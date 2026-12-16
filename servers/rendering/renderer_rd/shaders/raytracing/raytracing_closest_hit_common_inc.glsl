@@ -304,8 +304,15 @@ vec3 rt_hit_prev_world_pos(vec3 hit_pos) {
 	return rt_prev_world_pos(geom_idx, prev_obj_pos, mat4(gl_ObjectToWorldEXT));
 }
 
+// Per-hit shader outputs. Standard materials keep neutral defaults.
+vec3 rt_content_delta = vec3(0.0);
+vec3 rt_diffuse_scale = vec3(1.0);
+vec3 rt_specular_scale = vec3(1.0);
+float rt_aniso_strength = 0.0;
+vec3 rt_aniso_axis = vec3(1.0, 0.0, 0.0);
+
 void rt_store_velocity(vec3 hit_pos) {
-	imageStore(rt_velocity_image, ivec2(gl_LaunchIDEXT.xy), vec4(rt_motion_vector(hit_pos, rt_hit_prev_world_pos(hit_pos)), 0.0, 0.0));
+	imageStore(rt_velocity_image, ivec2(gl_LaunchIDEXT.xy), vec4(rt_motion_vector(hit_pos, rt_hit_prev_world_pos(hit_pos) - rt_content_delta), 0.0, 0.0));
 }
 
 // Write motion vectors for primary ray hits (bounce 0, sample 0 only).
@@ -406,6 +413,9 @@ MaterialProperties material_properties(vec3 p_albedo, float p_metallic, float p_
 	material.emissive = vec3(0.0);
 	material.transmissivness = 0.0;
 	material.opacity = 1.0;
+	material.anisotropy = 0.0;
+	material.anisoT = vec3(1.0, 0.0, 0.0);
+	material.anisoB = vec3(0.0, 1.0, 0.0);
 	vec3 f0 = baseColorToSpecularF0(p_albedo, p_metallic, material.dielectricF0);
 	float dfg_y = rt_prefiltered_dfg(p_roughness, clamp(p_NdotV, 0.0001, 1.0)).y;
 	material.energyCompensation = 1.0 + f0 * (1.0 / dfg_y - 1.0);
@@ -419,6 +429,12 @@ MaterialProperties material_properties_from_result(HitData h, MaterialResult m, 
 	MaterialProperties material = material_properties(m.albedo, m.metalness, m.roughness, m.specular, m.backlight,
 			rt_entry_material_flags(h.geometry_idx), dot(N, V));
 	material.emissive = m.emissive;
+	vec3 axis = rt_aniso_axis - N * dot(N, rt_aniso_axis);
+	if (abs(rt_aniso_strength) > 0.001 && dot(axis, axis) > 1e-8) {
+		material.anisotropy = clamp(rt_aniso_strength, -1.0, 1.0);
+		material.anisoT = normalize(axis);
+		material.anisoB = cross(N, material.anisoT);
+	}
 	return material;
 }
 
@@ -821,6 +837,7 @@ vec3 shade_local_surface(HitData h, MaterialResult m, vec3 N, vec3 V, bool p_is_
 	vec3 hit_pos_offset = offset_ray_origin(h.hit_pos, h.geometry_normal);
 	uint layers = geometries[h.geometry_idx].layers;
 	uint shadow_mask = rt_receiver_shadow_mask(h.geometry_idx);
+	rt_shadow_ignore = rt_entry_material(h.geometry_idx).shadow_ignore_groups;
 	if (RT_GET_MAX_BOUNCES() == 0u) {
 		// Direct only: one ray per light group, plus the rasterizer's ambient.
 		lit += lights_evaluate_direct_lighting_per_group(hit_pos_offset, N, V, material,
@@ -867,7 +884,17 @@ bool sample_surface_continuation(HitData h, MaterialResult m, vec3 N, vec3 V, in
 
 	vec3 next_dir;
 	vec3 brdf_weight;
-	if (!evalIndirectCombinedBRDF(rand2(ps.rng_state), N, h.geometry_normal, V, material, brdf_type, next_dir, brdf_weight, vec4(0.0))) {
+	vec2 u = rand2(ps.rng_state);
+	uint skip = brdf_type == DIFFUSE_TYPE ? rt_entry_material(h.geometry_idx).flat_gi_skip_groups : 0u;
+	if (skip != 0u && (ps.packed_bounces_flags & PEEL_RAY_FLAG) == 0u) {
+		float z = 1.0 - 2.0 * u.x;
+		float r = sqrt(max(0.0, 1.0 - z * z));
+		float phi = 6.28318530718 * u.y;
+		next_dir = vec3(r * cos(phi), r * sin(phi), z);
+		brdf_weight = diffuse_reflectance;
+		// Only opaque continuations reuse the peel alpha byte.
+		ps.packed_bounces_flags |= (skip << 16u) | RT_GROUP_FILTER_FLAG;
+	} else if (!evalIndirectCombinedBRDF(u, N, h.geometry_normal, V, material, brdf_type, next_dir, brdf_weight, vec4(0.0))) {
 		vec3 recovered_dir;
 		if (luminance(brdf_weight) == 0.0 ||
 				!recoverBelowHemisphereSample(next_dir, h.geometry_normal, recovered_dir)) {
@@ -876,7 +903,7 @@ bool sample_surface_continuation(HitData h, MaterialResult m, vec3 N, vec3 V, in
 		next_dir = recovered_dir;
 	}
 
-	ps.throughput *= brdf_weight;
+	ps.throughput *= brdf_weight * (brdf_type == DIFFUSE_TYPE ? rt_diffuse_scale : rt_specular_scale);
 	ps.packed_bounces_flags = (brdf_type == DIFFUSE_TYPE)
 			? inc_diffuse_bounce(ps.packed_bounces_flags) | LAST_BOUNCE_DIFFUSE_FLAG
 			: inc_total_bounce(ps.packed_bounces_flags) & ~LAST_BOUNCE_DIFFUSE_FLAG;
@@ -1071,6 +1098,9 @@ void shade_and_bounce(HitData h, MaterialResult m) {
 	PathState ps = path_unpack(payload);
 	// Every surface bounds this ray segment, even if it cannot continue the path.
 	ps.hit_t = gl_HitTEXT;
+	if ((ps.packed_bounces_flags & PEEL_RAY_FLAG) == 0u) {
+		ps.packed_bounces_flags &= ~(RT_GROUP_FILTER_FLAG | 0x00FF0000u);
+	}
 
 	vec3 V = -gl_WorldRayDirectionEXT;
 
@@ -1164,6 +1194,7 @@ void shade_and_bounce(HitData h, MaterialResult m) {
 	uint diffuse_bounces = get_diffuse_bounces(ps.packed_bounces_flags);
 
 	if (total_bounces == 0u && is_sample_zero(ps.packed_bounces_flags)) {
+		imageStore(rt_metallic_image, ivec2(gl_LaunchIDEXT.xy), vec4(m.metalness));
 		rt_store_normal_roughness(N, m.roughness);
 	}
 

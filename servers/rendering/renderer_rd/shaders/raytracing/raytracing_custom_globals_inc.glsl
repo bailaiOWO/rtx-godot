@@ -68,6 +68,9 @@ float rim = 0.0;
 float rim_tint = 0.0;
 float clearcoat = 0.0;
 float clearcoat_roughness = 0.0;
+vec3 rt_indirect_diffuse = vec3(1.0);
+vec3 rt_indirect_specular = vec3(1.0);
+vec3 rt_content_motion = vec3(0.0);
 float anisotropy = 0.0;
 vec2 anisotropy_flow = vec2(1.0, 0.0);
 float alpha_scissor_threshold = -1.0; // Negative until the shader writes ALPHA_SCISSOR_THRESHOLD; 0 keeps every texel, as in raster.
@@ -127,3 +130,12 @@ vec4 rt_fwidth(vec4 value) {
 
 /* RT_CUSTOM_VERTEX_FUNCTION */
 /* RT_CUSTOM_FRAGMENT_FUNCTION */
+
+#ifdef RT_CUSTOM_LIGHT
+// rtx-godot: the material's light() function, called by NEE once per light sample (see raytracing_lights_inc.glsl).
+void rt_custom_light(vec3 L, vec3 light_color, float attenuation, bool is_directional, float specular_amount,
+		uint light_cull_mask, inout vec3 diffuse_light, inout vec3 specular_light) {
+	vec3 light = normalize(mat3(read_view_matrix) * L);
+	/* RT_CUSTOM_LIGHT_CODE */
+}
+#endif

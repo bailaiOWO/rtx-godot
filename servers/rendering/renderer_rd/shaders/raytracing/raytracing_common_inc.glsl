@@ -122,6 +122,7 @@ void dlss_rr_write_albedo_guides(vec3 p_diffuse, vec3 p_specular) {
 // Samplers occupy 16-27 (see raytracing_samplers_inc.glsl); velocity sits at
 // the first free slot past them so we do not collide with either.
 layout(set = 0, binding = 28, rg16f) uniform image2D rt_velocity_image;
+layout(set = 0, binding = 44, r8) uniform writeonly image2D rt_metallic_image;
 layout(set = 0, binding = 15, r32f) uniform image2D rt_depth_image;
 layout(set = 0, binding = 43, rgba8) uniform writeonly image2D rt_normal_roughness_image;
 

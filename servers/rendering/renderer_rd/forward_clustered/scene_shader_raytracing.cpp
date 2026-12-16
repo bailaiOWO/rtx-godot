@@ -585,9 +585,9 @@ bool SceneShaderRaytracing::_preprocess_shader(RID p_material, bool p_is_procedu
 
 	ShaderCompiler::IdentifierActions actions;
 	actions.entry_point_stages["vertex"] = ShaderCompiler::STAGE_VERTEX;
+	actions.entry_point_stages["light"] = ShaderCompiler::STAGE_FRAGMENT;
 	actions.entry_point_stages["fragment"] = ShaderCompiler::STAGE_FRAGMENT;
 	if (p_is_procedural) {
-		actions.entry_point_stages["light"] = ShaderCompiler::STAGE_FRAGMENT;
 		actions.entry_point_stages["intersection"] = ShaderCompiler::STAGE_INTERSECTION;
 	}
 
@@ -641,6 +641,7 @@ bool SceneShaderRaytracing::_preprocess_shader(RID p_material, bool p_is_procedu
 	r_entry.vertex_code = gen_code.code.has("vertex") ? gen_code.code["vertex"] : String();
 	r_entry.fragment_code = gen_code.code.has("fragment") ? gen_code.code["fragment"] : String();
 	r_entry.texture_footprint_code = gen_code.code.has("texture_footprint") ? gen_code.code["texture_footprint"] : String();
+	r_entry.light_code = gen_code.code.has("light") ? gen_code.code["light"] : String();
 	r_entry.fragment_globals = gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT];
 	if (p_is_procedural) {
 		r_entry.intersection_code = gen_code.code.has("intersection") ? gen_code.code["intersection"] : String();
@@ -1361,6 +1362,10 @@ SceneShaderRaytracing::PipelineBuildTask *SceneShaderRaytracing::_make_pipeline_
 			s = s.replace("/* RT_CUSTOM_VERTEX_FUNCTION */", vertex_function);
 			s = s.replace("/* RT_CUSTOM_VERTEX_CALL */", vertex_call);
 			s = s.replace("/* RT_CUSTOM_TEXTURE_FOOTPRINT */", entry.texture_footprint_code);
+			if (!entry.light_code.is_empty()) {
+				s = s.replace_first(RT_CUSTOM_HIT_GROUP_DEFINE, String(RT_CUSTOM_HIT_GROUP_DEFINE) + "#define RT_CUSTOM_LIGHT\n");
+				s = s.replace("/* RT_CUSTOM_LIGHT_CODE */", entry.light_code);
+			}
 			si.ch_src = s;
 		}
 		// Per-HG any-hit: alpha-clip materials need it for scissor, blend
@@ -1907,6 +1912,10 @@ void SceneShaderRaytracing::init(const String p_defines) {
 		actions.renames["LIGHT"] = "light";
 		actions.renames["ATTENUATION"] = "attenuation";
 		actions.renames["DIFFUSE_LIGHT"] = "diffuse_light";
+		actions.renames["LIGHT_CULL_MASK"] = "light_cull_mask";
+		actions.renames["RT_INDIRECT_DIFFUSE"] = "rt_indirect_diffuse";
+		actions.renames["RT_INDIRECT_SPECULAR"] = "rt_indirect_specular";
+		actions.renames["RT_CONTENT_MOTION"] = "rt_content_motion";
 		actions.renames["SPECULAR_LIGHT"] = "specular_light";
 
 		actions.usage_defines["NORMAL"] = "#define NORMAL_USED\n";

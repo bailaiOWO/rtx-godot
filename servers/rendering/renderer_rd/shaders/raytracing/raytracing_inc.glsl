@@ -142,7 +142,7 @@ float payload_peel_scene_depth(PathPayload p) {
 }
 
 // Bounce count helpers. Bits 0-3: total, must hold RT_MAX_BOUNCES_LIMIT; bits 4-6: diffuse, must hold MAX_DIFFUSE_BOUNCES.
-// Bit 7: PEEL_SCENE_DEPTH_FLAG. Bit 8: LAST_BOUNCE_DIFFUSE_FLAG. Bits 9-13: DLSS-RR guide rays and replacement. Bit 14 is reserved.
+// Bit 7: PEEL_SCENE_DEPTH_FLAG. Bit 8: LAST_BOUNCE_DIFFUSE_FLAG. Bits 9-13: DLSS-RR guide rays and replacement. Bit 14 filters material groups.
 uint get_total_bounces(uint packed) {
 	return packed & 0xFu;
 }
@@ -150,6 +150,8 @@ uint get_diffuse_bounces(uint packed) {
 	return (packed >> 4u) & 0x7u;
 }
 
+// Bit 14 signals a primary retrace or a filtered diffuse continuation.
+const uint RT_GROUP_FILTER_FLAG = (1u << 14);
 // Set once the path has scattered through anything but a (near-)singular lobe.
 const uint NON_SINGULAR_PATH_FLAG = (1u << 15);
 #define SINGULAR_ROUGHNESS_MAX 0.05

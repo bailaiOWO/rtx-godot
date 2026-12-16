@@ -446,6 +446,7 @@ public:
 		String vertex_code;
 		String fragment_code;
 		String fragment_globals;
+		String light_code;
 		String intersection_code;
 		String intersection_globals;
 		String uniform_members; // GLSL struct members for uniform buffer

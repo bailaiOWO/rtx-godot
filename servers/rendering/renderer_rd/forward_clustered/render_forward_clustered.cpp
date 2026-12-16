@@ -2871,6 +2871,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		_render_3d_upscaling(p_render_data, scale_type, using_taa, time_step, DLSSRRGuideBuffers());
 	}
 
+	// rtx-godot: effects that need the upscaled image (see render_forward_clustered_pt.cpp).
+	if (rb_data.is_valid()) {
+		RENDER_TIMESTAMP("Process Post Upscale Compositor Effects");
+		_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_UPSCALE, p_render_data);
+	}
+
 	if (rb_data.is_valid()) {
 		_debug_draw_cluster(rb);
 

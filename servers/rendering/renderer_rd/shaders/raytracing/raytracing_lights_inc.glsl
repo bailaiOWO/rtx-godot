@@ -240,7 +240,23 @@ vec3 lights_projector_color(RTLightData light, vec3 p_dir) {
 	return projector.rgb * projector.a;
 }
 
+#define RT_MATERIAL_SHADOW_GROUPS
+uint rt_shadow_ignore = 0u;
 #include "raytracing_shadow_query_inc.glsl"
+
+#ifdef RT_CUSTOM_LIGHT
+void rt_custom_light(vec3 L, vec3 light_color, float attenuation, bool is_directional, float specular_amount,
+		uint light_cull_mask, inout vec3 diffuse_light, inout vec3 specular_light);
+
+// Same composition as the raster scene shader: DIFFUSE_LIGHT * ALBEDO * (1 - METALLIC) + SPECULAR_LIGHT.
+vec3 lights_custom_contribution(vec3 L, vec3 light_color, float visibility, bool is_directional, float specular_amount,
+		uint light_cull_mask, MaterialProperties material) {
+	vec3 diffuse_light = vec3(0.0);
+	vec3 specular_light = vec3(0.0);
+	rt_custom_light(L, light_color, visibility, is_directional, specular_amount, light_cull_mask, diffuse_light, specular_light);
+	return diffuse_light * baseColorToDiffuseReflectance(material.baseColor, material.metalness) + specular_light;
+}
+#endif
 
 // ============================================================================
 // Shadow Ray (traceRayEXT pipeline)
@@ -260,7 +276,7 @@ vec3 lights_trace_shadow_ray(vec3 origin, vec3 direction, float max_dist, uint p
 	PathState shadow_ps;
 	shadow_ps.radiance = vec3(0.0);
 	shadow_ps.throughput = vec3(1.0);
-	shadow_ps.packed_bounces_flags = set_shadow_ray(0u);
+	shadow_ps.packed_bounces_flags = set_shadow_ray(rt_shadow_ignore << 16u);
 	shadow_ps.rng_state = rng_state;
 	shadow_ps.hit_t = 0.0;
 	shadow_ps.offset_normal = vec3(0.0, 0.0, 1.0);
@@ -286,7 +302,7 @@ vec3 lights_trace_shadow_ray(vec3 origin, vec3 direction, float max_dist, uint p
 	PathState shadow_ps;
 	shadow_ps.radiance = vec3(0.0);
 	shadow_ps.throughput = vec3(1.0);
-	shadow_ps.packed_bounces_flags = set_shadow_ray(0u);
+	shadow_ps.packed_bounces_flags = set_shadow_ray(rt_shadow_ignore << 16u);
 	shadow_ps.rng_state = rng_state;
 	shadow_ps.hit_t = 0.0;
 	shadow_ps.offset_normal = vec3(0.0, 0.0, 1.0);
@@ -443,7 +459,12 @@ vec3 lights_evaluate_positional(RTLightData light, vec3 hit_pos, vec3 N, vec3 V,
 	float indirect_mul = is_indirect_bounce ? light.indirect_energy : 1.0;
 
 	// NdotL is already included in brdf_value.
+#ifdef RT_CUSTOM_LIGHT
+	return lights_custom_contribution(L, light.emission * projector_color * atten * indirect_mul, luminance(shadow_transmittance),
+			false, spec_mul, light.light_masks & 0xFFFFFu, material);
+#else
 	return brdf_value * light.emission * projector_color * shadow_transmittance * atten * indirect_mul;
+#endif
 }
 
 // Unweighted contribution of one directional light, one shadow ray.
@@ -453,9 +474,11 @@ vec3 lights_evaluate_directional(RTLightData light, vec3 hit_pos, vec3 N, vec3 V
 	float light_pdf;
 	vec3 L = lights_sample_cone(ls, rand2(rng_state), light_pdf);
 
+#ifndef RT_CUSTOM_LIGHT
 	if (dot(N, L) <= 0.0 && !godotShadesBackfacingLight(material)) {
 		return vec3(0.0);
 	}
+#endif
 
 	vec3 shadow_transmittance = lights_shadow_transmittance(light, hit_pos, L, ls.max_distance, p_receiver_shadow_mask, rng_state);
 
@@ -467,7 +490,12 @@ vec3 lights_evaluate_directional(RTLightData light, vec3 hit_pos, vec3 N, vec3 V
 
 	float indirect_mul = is_indirect_bounce ? light.indirect_energy : 1.0;
 
+#ifdef RT_CUSTOM_LIGHT
+	return lights_custom_contribution(L, light.emission * indirect_mul, luminance(shadow_transmittance),
+			true, spec_mul, light.light_masks & 0xFFFFFu, material);
+#else
 	return brdf_value * light.emission * shadow_transmittance * indirect_mul;
+#endif
 }
 
 // NEE with one shadow ray to a single light selected among all lights.

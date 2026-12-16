@@ -231,16 +231,27 @@ void main() {
 			ps.hit_t = -1.0; // A miss must not retain the previous segment's hit distance.
 			path_pack(payload, ps);
 			float t_far = (bounce == 0u) ? composite_t_max : 10000.0;
+			uint trace_flags = RT_RAY_FLAGS;
+			if ((flags_entry & RT_GROUP_FILTER_FLAG) != 0u) {
+				trace_flags |= gl_RayFlagsNoOpaqueEXT;
+				flags_entry &= ~(RT_GROUP_FILTER_FLAG | 0x00FF0000u);
+			}
 
 #ifdef USE_SER
 			hitObjectEXT hitObject;
-			hitObjectTraceRayEXT(hitObject, tlas, RT_RAY_FLAGS, RT_VIS_MASK, 0, 0, 0, ray_origin, 0.001, ray_dir, t_far, 0);
+			hitObjectTraceRayEXT(hitObject, tlas, trace_flags, RT_VIS_MASK, 0, 0, 0, ray_origin, 0.001, ray_dir, t_far, 0);
 			reorderThreadEXT(hitObject);
 			hitObjectExecuteShaderEXT(hitObject, 0);
 #else
-			traceRayEXT(tlas, RT_RAY_FLAGS, RT_VIS_MASK, 0, 0, 0, ray_origin, 0.001, ray_dir, t_far, 0);
+			traceRayEXT(tlas, trace_flags, RT_VIS_MASK, 0, 0, 0, ray_origin, 0.001, ray_dir, t_far, 0);
 #endif
 
+			if (bounce == 0u && (payload.packed_bounces_flags & RT_GROUP_FILTER_FLAG) != 0u &&
+					get_total_bounces(payload.packed_bounces_flags) == 0u) {
+				float behind = payload.hit_t;
+				payload.hit_t = -1.0;
+				traceRayEXT(tlas, RT_RAY_FLAGS, RT_VIS_MASK, 0, 0, 0, ray_origin, behind, ray_dir, t_far, 0);
+			}
 			ps = path_unpack(payload);
 #ifdef DLSS_RR_ENABLED
 			if (bounce == 0u && (ps.packed_bounces_flags & DLSS_RR_REPLACE_PENDING_FLAG) != 0u) {
@@ -533,6 +544,7 @@ void main() {
 			ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
 
 			imageStore(rt_depth_image, pixel, vec4(0.0));
+			imageStore(rt_metallic_image, pixel, vec4(0.0));
 			if (get_rt_param(RT_PARAM_WRITE_NORMAL_ROUGHNESS) > 0.5) {
 				imageStore(rt_normal_roughness_image, pixel, vec4(0.0));
 			}
@@ -733,8 +745,39 @@ vec2 rt_prefiltered_dfg(float p_roughness, float p_NdotV) {
 // ============================================================================
 void main() {
 	HitData h = compute_hit_data();
+	// For fringe materials, look for an eligible surface behind the current group.
+	// Raygen can retrace the same primary segment without consuming a bounce.
+	if (get_total_bounces(payload.packed_bounces_flags) == 0u &&
+			(payload.packed_bounces_flags & (PEEL_RAY_FLAG | RT_GROUP_FILTER_FLAG)) == 0u) {
+		MaterialData front = rt_entry_material(h.geometry_idx);
+		uint targets = front.see_through & 255u;
+		if (targets != 0u && rand(payload.rng_state) >= unpackHalf2x16(front.see_through).y) {
+			rayQueryEXT rq;
+			rayQueryInitializeEXT(rq, tlas, RT_RAY_FLAGS | gl_RayFlagsNoOpaqueEXT, RT_VIS_MASK, h.hit_pos, 0.0005, gl_WorldRayDirectionEXT, 0.5);
+			while (rayQueryProceedEXT(rq)) {
+				if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) {
+					continue;
+				}
+				uint idx = RT_RQ_GEOMETRY_IDX(rq, false);
+				MaterialData candidate = rt_entry_material(idx);
+				if ((candidate.instance_group_mask & ~front.instance_group_mask) != 0u &&
+						((candidate.flags & RT_MAT_FLAG_ALPHA_SCISSOR) == 0u ||
+						ray_query_alpha_test(idx, rayQueryGetIntersectionPrimitiveIndexEXT(rq, false), rayQueryGetIntersectionBarycentricsEXT(rq, false)))) {
+					rayQueryConfirmIntersectionEXT(rq);
+				}
+			}
+			if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT &&
+					(rt_entry_material(RT_RQ_GEOMETRY_IDX(rq, true)).instance_group_mask & targets) != 0u) {
+				payload.hit_t = gl_HitTEXT + rayQueryGetIntersectionTEXT(rq, true) - 0.0001;
+				payload.packed_bounces_flags |= RT_GROUP_FILTER_FLAG;
+				return;
+			}
+		}
+	}
 	write_primary_hit_depth(h.hit_pos);
+#ifndef RT_CUSTOM_HIT_GROUP
 	write_primary_hit_velocity(h.hit_pos);
+#endif
 
 #ifdef RT_CUSTOM_HIT_GROUP
 	// Mesh UV / UV2 footprints; ShaderCompiler scales them per texture() call through the coordinate math.
@@ -776,6 +819,12 @@ void main() {
 	// does), so the shading frame comes from the shader, not the mesh TBN.
 	vec3 world_tangent = normalize(view_to_world * tangent);
 	vec3 world_bitangent = normalize(view_to_world * binormal);
+	rt_aniso_axis = world_tangent * anisotropy_flow.x + world_bitangent * anisotropy_flow.y;
+	rt_aniso_strength = anisotropy;
+	rt_diffuse_scale = clamp(ao, 0.0, 1.0) * max(rt_indirect_diffuse, vec3(0.0));
+	rt_specular_scale = clamp(ao, 0.0, 1.0) * max(rt_indirect_specular, vec3(0.0));
+	rt_content_delta = view_to_world * rt_content_motion;
+	write_primary_hit_velocity(h.hit_pos);
 
 	// Apply normal map if it was written.
 	vec3 ts_normal = vec3(0.0, 0.0, 1.0);
@@ -802,6 +851,9 @@ void main() {
 		}
 	}
 #endif // RT_DEBUG_ENABLED
+#ifdef RT_CUSTOM_LIGHT
+	normal = normalize(mat3(read_view_matrix) * m.normal);
+#endif
 	shade_and_bounce(h, m);
 #else
 	// HG0: StandardMaterial3D evaluation.
@@ -970,6 +1022,11 @@ void main() {
 	uint geometry_idx = RT_HIT_GEOMETRY_IDX;
 	GeometryData geom = geometries[geometry_idx];
 	MaterialData mat = rt_entry_material(geometry_idx);
+	if ((payload.packed_bounces_flags & (SHADOW_RAY_FLAG | RT_GROUP_FILTER_FLAG)) != 0u &&
+			(mat.instance_group_mask & ~((payload.packed_bounces_flags >> 16u) & 255u)) == 0u) {
+		ignoreIntersectionEXT;
+		return;
+	}
 	bool transparent = (mat.flags & RT_MAT_FLAG_TRANSPARENT) != 0u;
 	bool alpha_scissor = (mat.flags & RT_MAT_FLAG_ALPHA_SCISSOR) != 0u;
 	if (!transparent && !alpha_scissor) {

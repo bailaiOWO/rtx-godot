@@ -70,7 +70,7 @@ struct InstanceMotionData {
 };
 
 // ============================================================================
-// MATERIAL DATA (matches C++ layout, 128 bytes)
+// MATERIAL DATA (matches C++ layout, 144 bytes)
 // ============================================================================
 
 // MaterialData::flags bits (must match RT_MAT_FLAG_* in render_raytracing.h).
@@ -145,6 +145,10 @@ struct MaterialData {
 	uint metallic_texture; // texture_metallic, or texture_orm for ORMMaterial3D.
 	uint ao_texture; // AO texture when AO is enabled; 0 (white) otherwise.
 	float emission_indirect; // BaseMaterial3D emission_indirect_energy, see MaterialResult::emission_indirect.
+	uint instance_group_mask;
+	uint shadow_ignore_groups;
+	uint flat_gi_skip_groups;
+	uint see_through; // Low byte selects groups, upper half stores opacity.
 };
 
 // Bindless index of a MaterialData *_texture.

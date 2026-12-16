@@ -293,6 +293,14 @@ struct MaterialProperties {
 	float3 backlight; // BACKLIGHT; light leaking through from behind the surface.
 	uint diffuseMode; // GODOT_DIFFUSE_*
 	uint specularMode; // GODOT_SPECULAR_*
+
+	// rtx-godot: anisotropic GGX, using Godot's ANISOTROPY convention
+	// (alpha_t = alpha / s, alpha_b = alpha * s, s = sqrt(1 - 0.9 * anisotropy)).
+	// anisoT / anisoB: orthonormal tangent frame around the shading normal, in the same space as the N
+	// given to the BRDF functions. anisotropy == 0 keeps the isotropic code path.
+	float anisotropy;
+	float3 anisoT;
+	float3 anisoB;
 };
 
 // Data needed to evaluate BRDF (surface and material properties at given point + configuration of light and normal vectors)
@@ -326,6 +334,17 @@ struct BrdfData {
 	// True when V/L is backfacing wrt. shading normal N
 	bool Vbackfacing;
 	bool Lbackfacing;
+
+	// rtx-godot: anisotropic GGX terms (alphaX = alphaY = alpha when isotropic).
+	bool anisotropic;
+	float alphaX; //< alpha along the anisotropy tangent T
+	float alphaY; //< alpha along the anisotropy bitangent B
+	float TdotH;
+	float BdotH;
+	float TdotL;
+	float BdotL;
+	float TdotV;
+	float BdotV;
 };
 
 // -------------------------------------------------------------------------
@@ -785,6 +804,29 @@ float GGX_D(float alphaSquared, float NdotH) {
 	return alphaSquared / (PI * b * b);
 }
 
+// rtx-godot: anisotropic GGX NDF (Burley 2012, normalized), as Godot's raster D_GGX_anisotropic.
+float GGX_D_Anisotropic(float alphaX, float alphaY, float TdotH, float BdotH, float NdotH) {
+	float a2 = alphaX * alphaY;
+	float3 v = float3(alphaY * TdotH, alphaX * BdotH, a2 * NdotH);
+	float v2 = dot(v, v);
+	float w2 = a2 / max(v2, 1e-20f);
+	return a2 * w2 * w2 * ONE_OVER_PI;
+}
+
+// rtx-godot: height-correlated anisotropic Smith G2 for GGX (Heitz 2014), already divided by the
+// specular denominator (4 * NdotL * NdotV), like Smith_G2_Height_Correlated_GGX_Lagarde.
+float Smith_G2_Height_Correlated_GGX_Anisotropic(float alphaX, float alphaY, float TdotV, float BdotV, float NdotV, float TdotL, float BdotL, float NdotL) {
+	float lambdaV = NdotL * length(float3(alphaX * TdotV, alphaY * BdotV, NdotV));
+	float lambdaL = NdotV * length(float3(alphaX * TdotL, alphaY * BdotL, NdotL));
+	return 0.5f / max(lambdaV + lambdaL, 0.00001f);
+}
+
+// rtx-godot: Smith Lambda of the anisotropic GGX distribution; 's' is in the local (T, B, N) frame.
+float Smith_G_Lambda_GGX_Anisotropic(float alphaX, float alphaY, float3 s) {
+	float z2 = max(0.00001f, s.z * s.z);
+	return 0.5f * (-1.0f + sqrt(1.0f + (alphaX * alphaX * s.x * s.x + alphaY * alphaY * s.y * s.y) / z2));
+}
+
 // -------------------------------------------------------------------------
 //    Microfacet model
 // -------------------------------------------------------------------------
@@ -909,8 +951,35 @@ float3 sampleSpecularMicrofacet(float3 Vlocal, float alpha, float alphaSquared, 
 	return Llocal;
 }
 
+#if MICROFACET_DISTRIBUTION == GGX
+// rtx-godot: VNDF sampling of the anisotropic GGX lobe. Vlocal is in the local (T, B, N) frame.
+// The weight is BRDF * NdotL / pdf = F * G2 / G1(V) (height correlated), as in the isotropic version.
+float3 sampleSpecularMicrofacetAnisotropic(float3 Vlocal, float alphaX, float alphaY, float3 specularF0, float f90, float3 energyCompensation, float2 u, OUT_PARAMETER(float3) weight) {
+	float3 Hlocal = sampleGGXVNDF(Vlocal, float2(alphaX, alphaY), u);
+	float3 Llocal = reflect(-Vlocal, Hlocal);
+
+	float HdotL = max(0.00001f, min(1.0f, dot(Hlocal, Llocal)));
+	float NdotV = max(0.00001f, min(1.0f, Vlocal.z));
+	float3 F = evalFresnel(specularF0, f90, HdotL);
+	float3 ms = energyCompensation;
+
+	float lambdaV = Smith_G_Lambda_GGX_Anisotropic(alphaX, alphaY, Vlocal);
+	float lambdaL = Smith_G_Lambda_GGX_Anisotropic(alphaX, alphaY, Llocal);
+	weight = ms * F * ((1.0f + lambdaV) / (1.0f + lambdaV + lambdaL));
+
+	return Llocal;
+}
+#endif
+
 // Evaluates microfacet specular BRDF
 float3 evalMicrofacet(const BrdfData data) {
+#if MICROFACET_DISTRIBUTION == GGX
+	if (data.anisotropic) {
+		float Da = GGX_D_Anisotropic(data.alphaX, data.alphaY, data.TdotH, data.BdotH, data.NdotH);
+		float Va = Smith_G2_Height_Correlated_GGX_Anisotropic(data.alphaX, data.alphaY, data.TdotV, data.BdotV, data.NdotV, data.TdotL, data.BdotL, data.NdotL);
+		return data.F * (Va * Da * data.NdotL);
+	}
+#endif
 	float D = Microfacet_D(max(0.00001f, data.alphaSquared), data.NdotH);
 	float G2 = Smith_G2(data.alpha, data.alphaSquared, data.NdotL, data.NdotV);
 
@@ -1097,6 +1166,31 @@ BrdfData prepareBRDFData(float3 N, float3 L, float3 V, MaterialProperties materi
 	data.alpha = material.roughness * material.roughness;
 	data.alphaSquared = data.alpha * data.alpha;
 
+	// rtx-godot: anisotropic GGX parameters (see MaterialProperties).
+	data.anisotropic = false;
+	data.alphaX = data.alpha;
+	data.alphaY = data.alpha;
+	data.TdotH = 0.0f;
+	data.BdotH = 0.0f;
+	data.TdotL = 0.0f;
+	data.BdotL = 0.0f;
+	data.TdotV = 0.0f;
+	data.BdotV = 0.0f;
+#if MICROFACET_DISTRIBUTION == GGX
+	if (abs(material.anisotropy) > 0.001f && data.alpha > 0.0f) {
+		float aspect = sqrt(1.0f - clamp(material.anisotropy, -1.0f, 1.0f) * 0.9f);
+		data.anisotropic = true;
+		data.alphaX = max(0.0001f, data.alpha / aspect);
+		data.alphaY = max(0.0001f, data.alpha * aspect);
+		data.TdotH = dot(material.anisoT, data.H);
+		data.BdotH = dot(material.anisoB, data.H);
+		data.TdotL = dot(material.anisoT, L);
+		data.BdotL = dot(material.anisoB, L);
+		data.TdotV = dot(material.anisoT, V);
+		data.BdotV = dot(material.anisoB, V);
+	}
+#endif
+
 	// Pre-calculate some more BRDF terms
 	data.f90 = godotF90(data.specularF0, material.metalness);
 	data.F = evalFresnel(data.specularF0, data.f90, data.LdotH);
@@ -1122,8 +1216,23 @@ bool evalIndirectCombinedBRDF(float2 u, float3 shadingNormal, float3 geometryNor
 
 	// Transform view direction into local space of our sampling routines
 	// (local space is oriented so that its positive Z axis points along the shading normal)
-	float4 qRotationToZ = getRotationToZAxis(shadingNormal);
-	float3 Vlocal = rotatePoint(qRotationToZ, V);
+	// rtx-godot: anisotropic materials use the (T, B, N) frame instead of the arbitrary rotation,
+	// so that alpha_x / alpha_y line up with the anisotropy tangent.
+	bool anisotropicFrame = false;
+#if MICROFACET_DISTRIBUTION == GGX
+	anisotropicFrame = abs(material.anisotropy) > 0.001f;
+#endif
+	float4 qRotationToZ = float4(0.0f, 0.0f, 0.0f, 1.0f);
+	float3 Vlocal;
+	MaterialProperties localMaterial = material;
+	if (anisotropicFrame) {
+		Vlocal = float3(dot(V, material.anisoT), dot(V, material.anisoB), dot(V, shadingNormal));
+		localMaterial.anisoT = float3(1.0f, 0.0f, 0.0f);
+		localMaterial.anisoB = float3(0.0f, 1.0f, 0.0f);
+	} else {
+		qRotationToZ = getRotationToZAxis(shadingNormal);
+		Vlocal = rotatePoint(qRotationToZ, V);
+	}
 	const float3 Nlocal = float3(0.0f, 0.0f, 1.0f);
 
 	float3 rayDirectionLocal = float3(0.0f, 0.0f, 0.0f);
@@ -1131,20 +1240,30 @@ bool evalIndirectCombinedBRDF(float2 u, float3 shadingNormal, float3 geometryNor
 	if (brdfType == DIFFUSE_TYPE) {
 		// Sample diffuse ray using cosine-weighted hemisphere sampling
 		rayDirectionLocal = sampleHemisphere(u);
-		const BrdfData data = prepareBRDFData(Nlocal, rayDirectionLocal, Vlocal, material);
+		const BrdfData data = prepareBRDFData(Nlocal, rayDirectionLocal, Vlocal, localMaterial);
 
 		sampleWeight = data.diffuseReflectance * godotDiffuseSampleWeight(data, material.diffuseMode);
 
 	} else if (brdfType == SPECULAR_TYPE) {
-		// Indirect specular stays GGX for every specular mode, like the rasterizer's reflections.
-		const BrdfData data = prepareBRDFData(Nlocal, float3(0.0f, 0.0f, 1.0f) /* unused L vector */, Vlocal, material);
-		rayDirectionLocal = sampleSpecular(Vlocal, data.alpha, data.alphaSquared, data.specularF0, data.f90, material.energyCompensation, u, sampleWeight);
+		const BrdfData data = prepareBRDFData(Nlocal, float3(0.0f, 0.0f, 1.0f) /* unused L vector */, Vlocal, localMaterial);
+#if MICROFACET_DISTRIBUTION == GGX
+		if (data.anisotropic) {
+			rayDirectionLocal = sampleSpecularMicrofacetAnisotropic(Vlocal, data.alphaX, data.alphaY, data.specularF0, data.f90, material.energyCompensation, u, sampleWeight);
+		} else
+#endif
+		{
+			rayDirectionLocal = sampleSpecular(Vlocal, data.alpha, data.alphaSquared, data.specularF0, data.f90, material.energyCompensation, u, sampleWeight);
+		}
 	}
 
 	// Transform sampled direction Llocal back to V vector space.
 	// Done before the early-out checks so the caller always receives a valid
 	// direction in 'rayDirection' (e.g. for below-hemisphere mirroring).
-	rayDirection = normalize(rotatePoint(invertRotation(qRotationToZ), rayDirectionLocal));
+	if (anisotropicFrame) {
+		rayDirection = normalize(material.anisoT * rayDirectionLocal.x + material.anisoB * rayDirectionLocal.y + shadingNormal * rayDirectionLocal.z);
+	} else {
+		rayDirection = normalize(rotatePoint(invertRotation(qRotationToZ), rayDirectionLocal));
+	}
 
 	// Prevent tracing direction with no contribution
 	if (luminance(sampleWeight) == 0.0f) {

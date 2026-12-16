@@ -178,6 +178,13 @@ ShaderTypes::ShaderTypes() {
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["BACKLIGHT"] = ShaderLanguage::TYPE_VEC3;
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["AO"] = ShaderLanguage::TYPE_FLOAT;
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["AO_LIGHT_AFFECT"] = ShaderLanguage::TYPE_FLOAT;
+	// rtx-godot: path-tracer-only outputs (use inside `#ifdef RT`): multipliers of the indirect diffuse / specular light
+	// gathered through this hit (on top of AO). The rasterizers do not declare them.
+	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["RT_INDIRECT_DIFFUSE"] = ShaderLanguage::TYPE_VEC3;
+	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["RT_INDIRECT_SPECULAR"] = ShaderLanguage::TYPE_VEC3;
+	// rtx-godot: path-tracer-only (inside `#ifdef RT`): how far the surface content at this pixel moved over the last frame
+	// (view space, metres), e.g. water running down a still surface; goes into the motion vectors so the denoiser follows it.
+	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["RT_CONTENT_MOTION"] = ShaderLanguage::TYPE_VEC3;
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["EMISSION"] = ShaderLanguage::TYPE_VEC3;
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["EMISSION_INDIRECT"] = ShaderLanguage::TYPE_FLOAT;
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["DEPTH"] = ShaderLanguage::TYPE_FLOAT;
@@ -246,6 +253,8 @@ ShaderTypes::ShaderTypes() {
 	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["LIGHT_AREA_DIFFUSE_MULTIPLIER"] = constt(ShaderLanguage::TYPE_VEC3);
 	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["LIGHT_AREA_SPECULAR_MULTIPLIER"] = constt(ShaderLanguage::TYPE_VEC3);
 	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["ATTENUATION"] = constt(ShaderLanguage::TYPE_FLOAT);
+	// rtx-godot: the light's cull mask (Light3D.light_cull_mask). Path tracer: the real mask; rasterizers: all layers.
+	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["LIGHT_CULL_MASK"] = constt(ShaderLanguage::TYPE_UINT);
 	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["ALBEDO"] = constt(ShaderLanguage::TYPE_VEC3);
 	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["BACKLIGHT"] = constt(ShaderLanguage::TYPE_VEC3);
 	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["METALLIC"] = constt(ShaderLanguage::TYPE_FLOAT);

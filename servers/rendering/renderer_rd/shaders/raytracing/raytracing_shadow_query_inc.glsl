@@ -41,6 +41,11 @@ vec3 ray_query_shadow_transmittance(vec3 origin, vec3 direction, float t_min, fl
 			continue;
 		}
 		uint geometry_idx = RT_RQ_GEOMETRY_IDX(shadow_rq, false);
+#ifdef RT_MATERIAL_SHADOW_GROUPS
+		if ((rt_entry_material(geometry_idx).instance_group_mask & ~rt_shadow_ignore) == 0u) {
+			continue;
+		}
+#endif
 		uint mat_flags = rt_entry_material_flags(geometry_idx);
 		if ((mat_flags & (RT_MAT_FLAG_TRANSPARENT | RT_MAT_FLAG_ALPHA_SCISSOR)) == 0u) {
 			rayQueryConfirmIntersectionEXT(shadow_rq);

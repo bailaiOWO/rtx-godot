@@ -48,6 +48,7 @@
 #include "servers/rendering/rendering_device.h"
 
 #define RB_TEX_RAYTRACING SNAME("raytracing")
+#define RB_TEX_RT_METALLIC SNAME("rt_metallic")
 #define RB_TEX_RT_DEPTH SNAME("rt_depth")
 #define RB_TEX_RT_NORMAL_ROUGHNESS_FALLBACK SNAME("rt_normal_roughness_fallback")
 #define RB_TEX_RT_SKY SNAME("rt_sky")
@@ -149,7 +150,7 @@ struct RT_InstanceMotionData {
 };
 static_assert(sizeof(RT_InstanceMotionData) == 48, "RT_InstanceMotionData must be 48 bytes");
 
-// Must match GLSL MaterialData (std430, 128 bytes). Bitfields fill from the low bit on every supported compiler,
+// Must match GLSL MaterialData (std430, 144 bytes). Bitfields fill from the low bit on every supported compiler,
 // which test_render_raytracing.h checks; GLSL unpacks them with the accessors in raytracing_data_inc.glsl.
 struct alignas(16) RT_MaterialData {
 	// Bits of the bindless texture index (GLSL rt_texture_index()) in every *_texture; 0 = white.
@@ -216,8 +217,13 @@ struct alignas(16) RT_MaterialData {
 		uint32_t channel : 8; // RTTextureChannel (GLSL rt_texture_channel()).
 	} ao_texture;
 	float emission_indirect; // BaseMaterial3D emission_indirect_energy: emission weight on indirect paths.
+	// Material groups are independent of the TLAS visibility and layer masks.
+	uint32_t instance_group_mask;
+	uint32_t shadow_ignore_groups;
+	uint32_t flat_gi_skip_groups;
+	uint32_t see_through; // Low byte selects groups, upper half stores fp16 opacity.
 };
-static_assert(sizeof(RT_MaterialData) == 128, "RT_MaterialData must be 128 bytes for std430, with every bitfield struct in one uint");
+static_assert(sizeof(RT_MaterialData) == 144, "RT_MaterialData must be 144 bytes for std430, with every bitfield struct in one uint");
 static_assert(BindlessBlock::MAX_BINDLESS_TEXTURES <= (1u << RT_MaterialData::TEXTURE_INDEX_BITS), "Bindless texture indices must fit RT_MaterialData textures");
 
 // p_value clamped to [0, 1] as GLSL unpackUnorm4x8() reads one byte.
@@ -286,6 +292,7 @@ inline RT_MaterialData rt_material_data_default() {
 	}
 	d.normal_map_depth = 1.0f;
 	d.emission_indirect = 1.0f;
+	d.instance_group_mask = 0xFFu;
 	rt_material_set_surface_params(d, 1.0f, 0.0f, 0.5f);
 	rt_material_set_packed_uv(d, 1.0f, Vector3(1, 1, 1), Vector3(), 1.0f);
 	return d;
@@ -698,6 +705,7 @@ struct RTMaterialData {
 	uint32_t global_buffer_index = UINT32_MAX;
 	uint32_t rt_sbt_offset = 0;
 	bool is_custom_shader = false;
+	bool casts_rt_shadow = true;
 	RID uniform_buffer; // Buffer pointer for mats > 512 bytes.
 	uint32_t uniform_pool_slot = UINT32_MAX; // Index into the material UBO pool, or UINT32_MAX (unused)
 	RID albedo_texture_rd;

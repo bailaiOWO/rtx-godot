@@ -8028,6 +8028,8 @@ static ufbxi_noinline ufbxi_parse_state ufbxi_update_parse_state(ufbxi_parse_sta
 			if (name == ufbxi_LayerElementPolygonGroup) return UFBXI_PARSE_LAYER_ELEMENT_POLYGON_GROUP;
 			if (name == ufbxi_LayerElementHole) return UFBXI_PARSE_LAYER_ELEMENT_HOLE;
 			if (name == ufbxi_LayerElementMaterial) return UFBXI_PARSE_LAYER_ELEMENT_MATERIAL;
+			// rtx-godot: Unity / AssetStudio exports keep the second UV channel in LayerElementNormalMapUV (read as UV2).
+			if (!strcmp(name, "LayerElementNormalMapUV")) return UFBXI_PARSE_LAYER_ELEMENT_UV;
 			if (!strncmp(name, "LayerElement", 12)) return UFBXI_PARSE_LAYER_ELEMENT_OTHER;
 		}
 		if (name == ufbxi_Shape) return UFBXI_PARSE_SHAPE;
@@ -13527,7 +13529,7 @@ ufbxi_nodiscard ufbxi_noinline static int ufbxi_read_mesh(ufbxi_context *uc, ufb
 	// Count the number of UV/color sets
 	size_t num_uv = 0, num_color = 0, num_bitangents = 0, num_tangents = 0;
 	ufbxi_for (ufbxi_node, n, node->children, node->num_children) {
-		if (n->name == ufbxi_LayerElementUV) num_uv++;
+		if (n->name == ufbxi_LayerElementUV || !strcmp(n->name, "LayerElementNormalMapUV")) num_uv++; // rtx-godot
 		if (n->name == ufbxi_LayerElementColor) num_color++;
 		if (n->name == ufbxi_LayerElementBinormal) num_bitangents++;
 		if (n->name == ufbxi_LayerElementTangent) num_tangents++;
@@ -13569,10 +13571,13 @@ ufbxi_nodiscard ufbxi_noinline static int ufbxi_read_mesh(ufbxi_context *uc, ufb
 				ufbxi_Tangents, ufbxi_TangentsIndex, ufbxi_TangentsW, 'r', 3));
 			if (!layer->elem.exists) num_tangents_read--;
 
-		} else if (n->name == ufbxi_LayerElementUV) {
+		} else if (n->name == ufbxi_LayerElementUV || !strcmp(n->name, "LayerElementNormalMapUV")) { // rtx-godot: + NormalMapUV
 			ufbx_uv_set *set = &mesh->uv_sets.data[mesh->uv_sets.count++];
 
 			ufbxi_ignore(ufbxi_get_val1(n, "I", &set->index));
+			if (n->name != ufbxi_LayerElementUV) {
+				set->index += 0x10000; // rtx-godot: after the regular UV sets, and not matched by Layer/TypedIndex.
+			}
 			if (!ufbxi_find_val1(n, ufbxi_Name, "S", &set->name)) {
 				set->name = ufbx_empty_string;
 			}

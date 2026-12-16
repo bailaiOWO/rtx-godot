@@ -689,6 +689,9 @@ void RenderRaytracing::rt_ensure_textures(RenderSceneBuffersRD *p_render_buffers
 	if (!p_render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RAYTRACING)) {
 		p_render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RAYTRACING, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1);
 	}
+	if (!p_render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_METALLIC)) {
+		p_render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_METALLIC, RD::DATA_FORMAT_R8_UNORM, usage_bits, RD::TEXTURE_SAMPLES_1);
+	}
 	if (!p_render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_DEPTH)) {
 		p_render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_DEPTH, RD::DATA_FORMAT_R32_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1);
 	}
@@ -3343,6 +3346,21 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 			rt_state.orm ? 1.0f : get_float("metallic", 0.0f), get_float("specular", 0.5f));
 	// Also weights unshaded albedo, so it is read with the emission feature disabled.
 	mat.emission_indirect = get_float("emission_indirect_energy", 1.0f);
+	mat_data->casts_rt_shadow = true;
+	if (mat_data->is_custom_shader) {
+		const Variant no_shadow = material_storage->material_get_param(p_material_rid, SNAME("rt_no_shadow"));
+		mat_data->casts_rt_shadow = !(no_shadow.get_type() == Variant::BOOL && bool(no_shadow));
+		auto group_param = [&](const StringName &p_name, int p_default) -> int {
+			Variant v = material_storage->material_get_param(p_material_rid, p_name);
+			return v.get_type() == Variant::INT ? int(v) : p_default;
+		};
+		const int group = group_param(SNAME("rt_shadow_group"), -1);
+		mat.instance_group_mask = group < 0 ? 0xFFu : 1u << MIN(group, 7);
+		mat.shadow_ignore_groups = group_param(SNAME("rt_shadow_ignore_groups"), 0) & 0xFFu;
+		mat.flat_gi_skip_groups = group_param(SNAME("rt_flat_gi_skip_groups"), 0) & 0xFFu;
+		const float alpha = CLAMP(get_float("rt_see_through_alpha", 1.0f), 0.0f, 1.0f);
+		mat.see_through = (group_param(SNAME("rt_see_through_groups"), 0) & 0xFFu) | (uint32_t(Math::make_half_float(alpha)) << 16);
+	}
 
 	// Addressing stored in fp16 slots, packed once below.
 	float uv1_blend_sharpness = 1.0f;
@@ -4157,6 +4175,11 @@ private:
 		uint8_t opaque = 0;
 		uint8_t shadow = 0;
 
+		// Filter before grouping surfaces into BLASes. Keep the camera and indirect rays intact.
+		static uint8_t filter_material(uint8_t p_mask, const RTMaterialData *p_material) {
+			return p_material->casts_rt_shadow ? p_mask : uint8_t(p_mask & ~RT_SHADOW_GROUPS_MASK);
+		}
+
 		// Transparent surfaces use the transparent camera lane.
 		uint8_t for_surface(bool p_transparent) const {
 			return p_transparent ? uint8_t((camera_visible ? RT_MASK_TRANSPARENT : 0) | shadow) : opaque;
@@ -4514,7 +4537,9 @@ void RTTlasBuilder::_add_procedural_instance(const Instance &p_inst, const Insta
 		ps->dirty = false;
 		_record_stats(mark, 0, 0, 0);
 	}
-	if (!ps->blas.is_valid() || p_masks.opaque == 0) {
+	const RTMaterialData *mat_data = rt.process_material(material_rid, material_storage->material_get_rt_invalidation_counter(material_rid));
+	const uint8_t material_mask = InstanceMasks::filter_material(p_masks.opaque, mat_data);
+	if (!ps->blas.is_valid() || material_mask == 0) {
 		return;
 	}
 
@@ -4523,7 +4548,7 @@ void RTTlasBuilder::_add_procedural_instance(const Instance &p_inst, const Insta
 	rt.tlas_instances.sbt_offsets.push_back(hg_index);
 
 	RT_GeometryData geom = {};
-	geom.flags = RT_GEOM_FLAG_PROCEDURAL | _self_shadowing_flag(p_masks.opaque);
+	geom.flags = RT_GEOM_FLAG_PROCEDURAL | _self_shadowing_flag(material_mask);
 	geom.vertex_buffer_address = ps->gpu_buffer_address;
 	geom.normal_byte_offset = RT_OFFSET_NONE;
 	geom.tangent_byte_offset = RT_OFFSET_NONE;
@@ -4535,7 +4560,6 @@ void RTTlasBuilder::_add_procedural_instance(const Instance &p_inst, const Insta
 	geom.aabb_size_z = (float)ps->culling_aabb.size.z;
 	geom.layers = p_inst.layer_mask;
 	geom.instance_uniforms_ofs = uint32_t(p_inst.shader_uniforms_offset);
-	const RTMaterialData *mat_data = rt.process_material(material_rid, material_storage->material_get_rt_invalidation_counter(material_rid));
 	_rt_set_entry_material(geom, mat_data, 0, 1.0f);
 	rt.geometry_data.push_back(geom);
 	RT_VALIDATE(RTGeometrySources sources; sources.vertex = ps->gpu_buffer; rt.geometry_sources.push_back(sources));
@@ -4546,7 +4570,7 @@ void RTTlasBuilder::_add_procedural_instance(const Instance &p_inst, const Insta
 	const uint32_t inst_flags = RD::ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT |
 			RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT;
 	rt.tlas_instances.flags.push_back(inst_flags);
-	rt.tlas_instances.masks.push_back(p_masks.opaque);
+	rt.tlas_instances.masks.push_back(material_mask);
 }
 
 // Resolves materials and warms data caches; compute dispatches and TLAS assembly happen in add_multimesh_surfaces.
@@ -4571,12 +4595,16 @@ void RTTlasBuilder::_gather_mm_surfaces(const Instance &p_inst, const InstanceMa
 	for (const SurfaceCache *mm_surf = p_inst.surface_caches; mm_surf; mm_surf = mm_surf->next, surface_ordinal++) {
 		const ShaderData::RTBlendClass blend_class = _blend_class(mm_surf->shader, _instance_alpha(p_inst));
 		const bool transparent = blend_class != ShaderData::RT_BLEND_OPAQUE;
-		const uint8_t tlas_mask = p_masks.for_surface(transparent);
+		uint8_t tlas_mask = p_masks.for_surface(transparent);
 		if (tlas_mask == 0 || !mm_surf->rt_base_pass) {
 			continue;
 		}
 
 		RTMaterialData *mat_data = rt._surface_material(mm_surf);
+		tlas_mask = InstanceMasks::filter_material(tlas_mask, mat_data);
+		if (tlas_mask == 0) {
+			continue;
+		}
 		if (!_hit_group_ready(mat_data)) {
 			pending_surface_count++;
 			continue;
@@ -4707,7 +4735,7 @@ bool RTTlasBuilder::_plan_mesh_instance(const RTPlanContext &p_ctx, RTPlanScratc
 		}
 		const ShaderData::RTBlendClass blend_class = _blend_class(surf->shader, instance_alpha);
 		const bool transparent = blend_class != ShaderData::RT_BLEND_OPAQUE;
-		const uint8_t tlas_mask = masks.for_surface(transparent);
+		uint8_t tlas_mask = masks.for_surface(transparent);
 		if (tlas_mask == 0) {
 			continue;
 		}
@@ -4717,6 +4745,10 @@ bool RTTlasBuilder::_plan_mesh_instance(const RTPlanContext &p_ctx, RTPlanScratc
 		const RTMaterialData *mat_data = rt._plan_surface_material(p_ctx, surf, material_slot, material_counter);
 		if (!mat_data) {
 			return false;
+		}
+		tlas_mask = InstanceMasks::filter_material(tlas_mask, mat_data);
+		if (tlas_mask == 0) {
+			continue;
 		}
 		if (!_hit_group_ready(mat_data)) {
 			all_hit_groups_ready = false;
@@ -5961,6 +5993,14 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 		} else {
 			u.append_id(RendererRD::MeshStorage::get_singleton()->get_default_rd_storage_buffer());
 		}
+		uniforms.push_back(u);
+	}
+
+	{
+		RD::Uniform u;
+		u.binding = 44;
+		u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+		u.append_id(rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_METALLIC));
 		uniforms.push_back(u);
 	}
 
