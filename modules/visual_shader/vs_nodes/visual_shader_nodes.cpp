@@ -31,9 +31,12 @@
 #include "visual_shader_nodes.h"
 #include "visual_shader_nodes.compat.inc"
 
+#include "core/config/project_settings.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "servers/rendering/rendering_server.h"
+
+#include "modules/modules_enabled.gen.h" // IWYU pragma: keep. For texture_streaming.
 
 ////////////// Vector Base
 
@@ -768,7 +771,7 @@ String VisualShaderNodeTexture::generate_global(Shader::Mode p_mode, VisualShade
 
 String VisualShaderNodeTexture::generate_code(Shader::Mode p_mode, VisualShader::Type p_type, int p_id, const String *p_input_vars, const String *p_output_vars, bool p_for_preview) const {
 	String default_uv;
-	if (p_mode == Shader::MODE_CANVAS_ITEM || p_mode == Shader::MODE_SPATIAL) {
+	if (p_type != VisualShader::TYPE_MAX && (p_mode == Shader::MODE_CANVAS_ITEM || p_mode == Shader::MODE_SPATIAL)) {
 		if (source == SOURCE_SCREEN) {
 			default_uv = "SCREEN_UV";
 		} else {
@@ -1251,7 +1254,7 @@ String VisualShaderNodeSample3D::generate_code(Shader::Mode p_mode, VisualShader
 		}
 	}
 	String default_uv;
-	if (p_mode == Shader::MODE_CANVAS_ITEM || p_mode == Shader::MODE_SPATIAL) {
+	if (p_type != VisualShader::TYPE_MAX && (p_mode == Shader::MODE_CANVAS_ITEM || p_mode == Shader::MODE_SPATIAL)) {
 		default_uv = "vec3(UV, 0.0)";
 	} else {
 		default_uv = "vec3(0.0)";
@@ -1501,7 +1504,7 @@ String VisualShaderNodeCubemap::generate_code(Shader::Mode p_mode, VisualShader:
 	}
 
 	String default_uv;
-	if (p_mode == Shader::MODE_CANVAS_ITEM || p_mode == Shader::MODE_SPATIAL) {
+	if (p_type != VisualShader::TYPE_MAX && (p_mode == Shader::MODE_CANVAS_ITEM || p_mode == Shader::MODE_SPATIAL)) {
 		default_uv = "vec3(UV, 0.0)";
 	} else {
 		default_uv = "vec3(0.0)";
@@ -3434,7 +3437,7 @@ String VisualShaderNodeUVFunc::generate_code(Shader::Mode p_mode, VisualShader::
 
 	String uv;
 	if (p_input_vars[0].is_empty()) {
-		if (p_mode == Shader::MODE_CANVAS_ITEM || p_mode == Shader::MODE_SPATIAL) {
+		if (p_type != VisualShader::TYPE_MAX && (p_mode == Shader::MODE_CANVAS_ITEM || p_mode == Shader::MODE_SPATIAL)) {
 			uv = "UV";
 		} else {
 			uv = "vec2(0.0)";
@@ -3567,7 +3570,7 @@ String VisualShaderNodeUVPolarCoord::generate_code(Shader::Mode p_mode, VisualSh
 
 	String uv;
 	if (p_input_vars[0].is_empty()) {
-		if (p_mode == Shader::MODE_CANVAS_ITEM || p_mode == Shader::MODE_SPATIAL) {
+		if (p_type != VisualShader::TYPE_MAX && (p_mode == Shader::MODE_CANVAS_ITEM || p_mode == Shader::MODE_SPATIAL)) {
 			uv = "UV";
 		} else {
 			uv = "vec2(0.0)";
@@ -6825,6 +6828,33 @@ String VisualShaderNodeTextureParameterTriplanar::generate_global_per_node(Shade
 	code += "	varying vec3 triplanar_power_normal;\n";
 	code += "	varying vec3 triplanar_pos;\n";
 
+#ifdef MODULE_TEXTURE_STREAMING_ENABLED
+	// Texture streaming feedback for triplanar.
+	// Keep in sync with base material shader.
+	if (p_mode == Shader::MODE_SPATIAL && GLOBAL_GET_CACHED(bool, "rendering/textures/streaming/enabled")) {
+		code += "\n";
+		code += "	float triplanar_streaming_lod(vec3 p_pos_ddx, vec3 p_pos_ddy, vec3 p_weights) {\n";
+		code += "		vec2 uv_ddx;\n";
+		code += "		vec2 uv_ddy;\n";
+		code += "		if (p_weights.x >= p_weights.y && p_weights.x >= p_weights.z) {\n";
+		code += "			uv_ddx = p_pos_ddx.zy;\n";
+		code += "			uv_ddy = p_pos_ddy.zy;\n";
+		code += "		} else if (p_weights.y >= p_weights.z) {\n";
+		code += "			uv_ddx = p_pos_ddx.xz;\n";
+		code += "			uv_ddy = p_pos_ddy.xz;\n";
+		code += "		} else {\n";
+		code += "			uv_ddx = p_pos_ddx.xy;\n";
+		code += "			uv_ddy = p_pos_ddy.xy;\n";
+		code += "		}\n";
+		code += "		float uv_ddx_sq = dot(uv_ddx, uv_ddx);\n";
+		code += "		float uv_ddy_sq = dot(uv_ddy, uv_ddy);\n";
+		code += "		const float MAX_ANISOTROPY = 16.0;\n";
+		code += "		float footprint_sq = max(min(uv_ddx_sq, uv_ddy_sq), max(uv_ddx_sq, uv_ddy_sq) / (MAX_ANISOTROPY * MAX_ANISOTROPY));\n";
+		code += "		return 0.5 * log2(max(footprint_sq, 1e-30)) + 12.0;\n";
+		code += "	}\n";
+	}
+#endif
+
 	return code;
 }
 
@@ -6864,6 +6894,15 @@ String VisualShaderNodeTextureParameterTriplanar::generate_code(Shader::Mode p_m
 	} else {
 		code += "	" + p_output_vars[0] + " = triplanar_texture(" + id + ", " + p_input_vars[0] + ", " + p_input_vars[1] + ");\n";
 	}
+
+#ifdef MODULE_TEXTURE_STREAMING_ENABLED
+	bool streaming_enabled = GLOBAL_GET_CACHED(bool, "rendering/textures/streaming/enabled");
+	if (!p_for_preview && p_mode == Shader::MODE_SPATIAL && p_type == VisualShader::TYPE_FRAGMENT && streaming_enabled) {
+		const String weights = p_input_vars[0].is_empty() ? String("triplanar_power_normal") : p_input_vars[0];
+		const String pos = p_input_vars[1].is_empty() ? String("triplanar_pos") : p_input_vars[1];
+		code += "	STREAMING_LOD = triplanar_streaming_lod(dFdx(" + pos + "), dFdy(" + pos + "), " + weights + ");\n";
+	}
+#endif
 
 	return code;
 }
@@ -7254,7 +7293,7 @@ String VisualShaderNodeFresnel::generate_code(Shader::Mode p_mode, VisualShader:
 	String normal;
 	String view;
 	if (p_input_vars[0].is_empty()) {
-		if (p_mode == Shader::MODE_CANVAS_ITEM || p_mode == Shader::MODE_SPATIAL) {
+		if (p_type != VisualShader::TYPE_MAX && (p_mode == Shader::MODE_CANVAS_ITEM || p_mode == Shader::MODE_SPATIAL)) {
 			normal = "NORMAL";
 		} else {
 			normal = "vec3(0.0)";
@@ -7263,7 +7302,7 @@ String VisualShaderNodeFresnel::generate_code(Shader::Mode p_mode, VisualShader:
 		normal = p_input_vars[0];
 	}
 	if (p_input_vars[1].is_empty()) {
-		if (p_mode == Shader::MODE_SPATIAL && !p_for_preview) {
+		if (p_type != VisualShader::TYPE_MAX && p_mode == Shader::MODE_SPATIAL && !p_for_preview) {
 			view = "VIEW";
 		} else {
 			view = "vec3(0.0)";
@@ -7815,13 +7854,9 @@ String VisualShaderNodeBillboard::generate_code(Shader::Mode p_mode, VisualShade
 
 	switch (billboard_type) {
 		case BILLBOARD_TYPE_ENABLED:
-			code += "	{\n";
-			code += "		mat4 __mvm = VIEW_MATRIX * mat4(INV_VIEW_MATRIX[0], INV_VIEW_MATRIX[1], INV_VIEW_MATRIX[2], MODEL_MATRIX[3]);\n";
-			if (keep_scale) {
-				code += "		__mvm = __mvm * mat4(vec4(length(MODEL_MATRIX[0].xyz), 0.0, 0.0, 0.0), vec4(0.0, length(MODEL_MATRIX[1].xyz), 0.0, 0.0), vec4(0.0, 0.0, length(MODEL_MATRIX[2].xyz), 0.0), vec4(0.0, 0.0, 0.0, 1.0));\n";
-			}
-			code += "		" + p_output_vars[0] + " = __mvm;\n";
-			code += "	}\n";
+		case BILLBOARD_TYPE_PARTICLES:
+			// Applied by the render mode reported in get_render_modes() before vertex() runs.
+			code += "	" + p_output_vars[0] + " = MODELVIEW_MATRIX;\n";
 			break;
 		case BILLBOARD_TYPE_FIXED_Y:
 			code += "	{\n";
@@ -7834,22 +7869,38 @@ String VisualShaderNodeBillboard::generate_code(Shader::Mode p_mode, VisualShade
 			code += "		" + p_output_vars[0] + " = __mvm;\n";
 			code += "	}\n";
 			break;
-		case BILLBOARD_TYPE_PARTICLES:
-			code += "	{\n";
-			code += "		mat4 __wm = mat4(normalize(INV_VIEW_MATRIX[0]), normalize(INV_VIEW_MATRIX[1]), normalize(INV_VIEW_MATRIX[2]), MODEL_MATRIX[3]);\n";
-			code += "		__wm = __wm * mat4(vec4(cos(INSTANCE_CUSTOM.x), -sin(INSTANCE_CUSTOM.x), 0.0, 0.0), vec4(sin(INSTANCE_CUSTOM.x), cos(INSTANCE_CUSTOM.x), 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0));\n";
-			if (keep_scale) {
-				code += "		__wm = __wm * mat4(vec4(length(MODEL_MATRIX[0].xyz), 0.0, 0.0, 0.0), vec4(0.0, length(MODEL_MATRIX[1].xyz), 0.0, 0.0), vec4(0.0, 0.0, length(MODEL_MATRIX[2].xyz), 0.0), vec4(0.0, 0.0, 0.0, 1.0));\n";
-			}
-			code += "		" + p_output_vars[0] + " = VIEW_MATRIX * __wm;\n";
-			code += "	}\n";
-			break;
 		default:
 			code += "	" + p_output_vars[0] + " = mat4(1.0);\n";
 			break;
 	}
 
 	return code;
+}
+
+Vector<StringName> VisualShaderNodeBillboard::get_render_modes(Shader::Mode p_mode, VisualShader::Type p_type) const {
+	Vector<StringName> render_modes;
+	if (p_mode != Shader::MODE_SPATIAL || p_type != VisualShader::TYPE_VERTEX) {
+		return render_modes;
+	}
+	switch (billboard_type) {
+		case BILLBOARD_TYPE_ENABLED:
+			render_modes.push_back("billboard");
+			break;
+		case BILLBOARD_TYPE_PARTICLES:
+			render_modes.push_back("billboard_particles");
+			break;
+		case BILLBOARD_TYPE_FIXED_Y:
+			// Locks to the model's own Y axis, which no fixed-function mode matches, so the hand-written
+			// MODELVIEW_MATRIX must be vertex-captured by the path tracer.
+			render_modes.push_back("rt_vertex_dynamic");
+			return render_modes;
+		default:
+			return render_modes;
+	}
+	if (keep_scale) {
+		render_modes.push_back("billboard_keep_scale");
+	}
+	return render_modes;
 }
 
 bool VisualShaderNodeBillboard::is_show_prop_names() const {

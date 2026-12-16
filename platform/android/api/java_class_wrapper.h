@@ -80,6 +80,7 @@ class JavaClass : public RefCounted {
 	struct FieldInfo {
 		bool _static = false;
 		bool _final = false;
+		bool _constant_value_initialized = false;
 		uint32_t field_type = 0;
 		StringName field_sig;
 		jfieldID field = nullptr;
@@ -269,7 +270,7 @@ class JavaClassWrapper : public Object {
 	friend class JavaClass;
 	jmethodID Class_getConstructors;
 	jmethodID Class_getDeclaredMethods;
-	jmethodID Class_getFields;
+	jmethodID Class_getDeclaredFields;
 	jmethodID Class_getInterfaces;
 	jmethodID Class_getName;
 	jmethodID Class_getSuperclass;

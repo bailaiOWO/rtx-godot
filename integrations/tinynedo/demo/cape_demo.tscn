@@ -1,0 +1,120 @@
+[gd_scene load_steps=13 format=3]
+
+[ext_resource type="Script" path="res://demo/cape_demo.gd" id="1_demo"]
+[ext_resource type="Script" path="res://demo/orbit_camera.gd" id="2_cam"]
+[ext_resource type="Script" path="res://addons/tinynedo/tiny_nedo_cloth.gd" id="3_cloth"]
+
+[sub_resource type="ProceduralSkyMaterial" id="SkyMat_1"]
+sky_top_color = Color(0.06, 0.08, 0.13, 1)
+sky_horizon_color = Color(0.11, 0.14, 0.20, 1)
+ground_bottom_color = Color(0.05, 0.06, 0.09, 1)
+ground_horizon_color = Color(0.10, 0.13, 0.18, 1)
+
+[sub_resource type="Sky" id="Sky_1"]
+sky_material = SubResource("SkyMat_1")
+
+[sub_resource type="Environment" id="Env_1"]
+background_mode = 2
+sky = SubResource("Sky_1")
+ambient_light_source = 2
+ambient_light_color = Color(0.65, 0.74, 0.90, 1)
+ambient_light_energy = 0.35
+tonemap_mode = 3
+tonemap_exposure = 1.05
+
+[sub_resource type="CylinderMesh" id="FloorMesh_1"]
+top_radius = 6.0
+bottom_radius = 6.0
+height = 0.04
+radial_segments = 64
+
+[sub_resource type="BoxShape3D" id="FloorShape"]
+size = Vector3(8, 0.1, 8)
+
+[sub_resource type="SphereShape3D" id="SphereShape_1"]
+radius = 0.24
+
+[sub_resource type="SphereMesh" id="SphereMesh_1"]
+radius = 0.23
+height = 0.46
+
+[sub_resource type="BoxShape3D" id="BoxShape_1"]
+size = Vector3(0.42, 0.30, 0.42)
+
+[sub_resource type="BoxMesh" id="BoxMesh_1"]
+size = Vector3(0.40, 0.28, 0.40)
+
+[node name="TinyNedoDemo" type="Node3D"]
+script = ExtResource("1_demo")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Env_1")
+
+[node name="KeyLight" type="DirectionalLight3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 3.2, 4.0, -2.4)
+light_color = Color(1, 0.96, 0.90, 1)
+light_energy = 1.75
+shadow_enabled = true
+
+[node name="RimLight" type="DirectionalLight3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -2.6, 2.2, 2.5)
+light_color = Color(0.58, 0.77, 0.99, 1)
+light_energy = 1.3
+
+[node name="OrbitCamera" type="Camera3D" parent="."]
+fov = 40.0
+near = 0.05
+far = 40.0
+script = ExtResource("2_cam")
+
+[node name="FloorMesh" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -0.02, 0)
+mesh = SubResource("FloorMesh_1")
+
+[node name="HeroRig" type="Node3D" parent="."]
+
+[node name="TorsoGroup" type="Node3D" parent="HeroRig"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.05, 0)
+
+[node name="LeftLeg" type="Node3D" parent="HeroRig"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -0.095, 0.96, 0)
+
+[node name="RightLeg" type="Node3D" parent="HeroRig"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0.095, 0.96, 0)
+
+[node name="Floor" type="StaticBody3D" parent="."]
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="Floor"]
+position = Vector3(0, -0.05, 0)
+shape = SubResource("FloorShape")
+
+[node name="SphereCollider" type="RigidBody3D" parent="."]
+angular_damp_mode = 1
+angular_damp = 0.0
+visible = false
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.3, 0)
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="SphereCollider"]
+shape = SubResource("SphereShape_1")
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="SphereCollider"]
+mesh = SubResource("SphereMesh_1")
+
+[node name="BoxCollider" type="StaticBody3D" parent="."]
+visible = false
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.22, 0)
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="BoxCollider"]
+shape = SubResource("BoxShape_1")
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="BoxCollider"]
+mesh = SubResource("BoxMesh_1")
+
+[node name="ClothMesh" type="MeshInstance3D" parent="."]
+
+[node name="TinyNedoCloth" type="Node3D" parent="."]
+script = ExtResource("3_cloth")
+auto_initialize = false
+simulation_hz = 60.0
+substeps = 2
+iterations = 8

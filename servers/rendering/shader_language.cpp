@@ -9936,7 +9936,8 @@ Error ShaderLanguage::_parse_shader(const HashMap<StringName, FunctionInfo> &p_f
 								static Vector<int> supported_hints = {
 									TK_HINT_SOURCE_COLOR, TK_HINT_COLOR_CONVERSION_DISABLED, TK_REPEAT_DISABLE, TK_REPEAT_ENABLE,
 									TK_FILTER_LINEAR, TK_FILTER_LINEAR_MIPMAP, TK_FILTER_LINEAR_MIPMAP_ANISOTROPIC,
-									TK_FILTER_NEAREST, TK_FILTER_NEAREST_MIPMAP, TK_FILTER_NEAREST_MIPMAP_ANISOTROPIC
+									TK_FILTER_NEAREST, TK_FILTER_NEAREST_MIPMAP, TK_FILTER_NEAREST_MIPMAP_ANISOTROPIC,
+									TK_HINT_NO_STORAGE, TK_HINT_NO_EDITOR
 								};
 								if (!supported_hints.has(tk.type)) {
 									_set_error(RTR("This hint is not supported for uniform arrays."));
@@ -11380,6 +11381,20 @@ Error ShaderLanguage::_parse_shader_mode(bool p_is_stencil, const Vector<ModeInf
 			_set_error(vformat(RTR("Invalid render mode: '%s'."), smode));
 		}
 		return ERR_PARSE_ERROR;
+	}
+
+	if (!p_is_stencil) {
+		static const char *exclusive_billboard_modes[] = { "billboard", "billboard_y", "billboard_particles" };
+		for (const char *billboard_mode : exclusive_billboard_modes) {
+			if (smode == billboard_mode) {
+				for (const char *other : exclusive_billboard_modes) {
+					if (current_modes.has(StringName(other))) {
+						_set_error(vformat(RTR("Conflicting render modes: '%s' and '%s'. Only one billboard mode can be set."), other, smode));
+						return ERR_PARSE_ERROR;
+					}
+				}
+			}
+		}
 	}
 
 	if (p_is_stencil) {

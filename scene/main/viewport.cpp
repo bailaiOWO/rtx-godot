@@ -41,6 +41,7 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, RenderingServer);
 #include "core/object/class_db.h"
 #include "core/templates/pair.h"
 #include "core/templates/sort_array.h"
+#include "scene/audio/audio_stream_player.h"
 #include "scene/gui/control.h"
 #include "scene/gui/label.h"
 #include "scene/gui/popup.h"
@@ -572,6 +573,18 @@ void Viewport::_update_viewport_path() {
 	}
 }
 
+void Viewport::_update_debug_name() {
+	if (!is_inside_tree()) {
+		return;
+	}
+
+	// Most SubViewports keep their default (or auto-generated "@") name, so those borrow the parent's name instead.
+	const String node_name = get_name();
+	const bool generic_name = node_name == get_class() || node_name.begins_with("@");
+	const String debug_name = get_tree()->get_root() == this ? String("Main") : (generic_name ? String(get_parent()->get_name()) : node_name);
+	RS::get_singleton()->viewport_set_debug_name(viewport, debug_name);
+}
+
 bool Viewport::_can_hide_focus_state() {
 	return Engine::get_singleton()->is_editor_hint() || GLOBAL_GET_CACHED(int, "gui/common/show_focus_state_on_pointer_event") < 2;
 }
@@ -594,6 +607,7 @@ void Viewport::_notification(int p_what) {
 	switch (p_what) {
 		case NOTIFICATION_ENTER_TREE: {
 			_update_viewport_path();
+			_update_debug_name();
 
 			if (get_parent()) {
 				parent = get_parent()->get_viewport();
@@ -613,14 +627,16 @@ void Viewport::_notification(int p_what) {
 #endif // _3D_DISABLED
 
 			add_to_group("_viewports");
-#if !defined(PHYSICS_2D_DISABLED) || !defined(PHYSICS_3D_DISABLED)
-			if (get_tree()->is_debugging_collisions_hint()) {
 #ifndef PHYSICS_2D_DISABLED
+			if (PhysicsServer2D::get_singleton()->debug_is_enabled()) {
 				PhysicsServer2D::get_singleton()->space_set_debug_contacts(find_world_2d()->get_space(), get_tree()->get_collision_debug_contact_count());
 				contact_2d_debug = RenderingServer::get_singleton()->canvas_item_create();
 				RenderingServer::get_singleton()->canvas_item_set_parent(contact_2d_debug, current_canvas);
+				set_physics_process_internal(true);
+			}
 #endif // PHYSICS_2D_DISABLED
 #ifndef PHYSICS_3D_DISABLED
+			if (PhysicsServer3D::get_singleton()->debug_is_enabled()) {
 				PhysicsServer3D::get_singleton()->space_set_debug_contacts(find_world_3d()->get_space(), get_tree()->get_collision_debug_contact_count());
 				contact_3d_debug_multimesh = RenderingServer::get_singleton()->multimesh_create();
 				RenderingServer::get_singleton()->multimesh_allocate_data(contact_3d_debug_multimesh, get_tree()->get_collision_debug_contact_count(), RSE::MULTIMESH_TRANSFORM_3D, false);
@@ -630,10 +646,9 @@ void Viewport::_notification(int p_what) {
 				RenderingServer::get_singleton()->instance_set_base(contact_3d_debug_instance, contact_3d_debug_multimesh);
 				RenderingServer::get_singleton()->instance_set_scenario(contact_3d_debug_instance, find_world_3d()->get_scenario());
 				RenderingServer::get_singleton()->instance_geometry_set_flag(contact_3d_debug_instance, RSE::INSTANCE_FLAG_DRAW_NEXT_FRAME_IF_VISIBLE, true);
-#endif // PHYSICS_3D_DISABLED
 				set_physics_process_internal(true);
 			}
-#endif // !defined(PHYSICS_2D_DISABLED) || !defined(PHYSICS_3D_DISABLED)
+#endif // PHYSICS_3D_DISABLED
 			_update_texture_filter_changed(false);
 			_update_texture_repeat_changed(false);
 		} break;
@@ -699,6 +714,7 @@ void Viewport::_notification(int p_what) {
 
 		case NOTIFICATION_PATH_RENAMED: {
 			_update_viewport_path();
+			_update_debug_name();
 		} break;
 
 #ifndef XR_DISABLED
@@ -719,7 +735,7 @@ void Viewport::_notification(int p_what) {
 			}
 
 #ifndef PHYSICS_2D_DISABLED
-			if (get_tree()->is_debugging_collisions_hint() && contact_2d_debug.is_valid()) {
+			if (PhysicsServer2D::get_singleton()->debug_is_enabled() && contact_2d_debug.is_valid()) {
 				RenderingServer::get_singleton()->canvas_item_clear(contact_2d_debug);
 				RenderingServer::get_singleton()->canvas_item_set_draw_index(contact_2d_debug, 0xFFFFF); //very high index
 
@@ -733,7 +749,7 @@ void Viewport::_notification(int p_what) {
 			}
 #endif // PHYSICS_2D_DISABLED
 #ifndef PHYSICS_3D_DISABLED
-			if (get_tree()->is_debugging_collisions_hint() && contact_3d_debug_multimesh.is_valid()) {
+			if (PhysicsServer3D::get_singleton()->debug_is_enabled() && contact_3d_debug_multimesh.is_valid()) {
 				Vector<Vector3> points = PhysicsServer3D::get_singleton()->space_get_contacts(find_world_3d()->get_space());
 				int point_count = PhysicsServer3D::get_singleton()->space_get_contact_count(find_world_3d()->get_space());
 
@@ -1503,7 +1519,7 @@ Vector2 Viewport::get_mouse_position() const {
 		// Rely on the most recent mouse coordinate from an InputEventMouse in push_input.
 		// In this case get_screen_transform is not applicable, because it is ambiguous.
 		return gui.last_mouse_pos;
-	} else if (DisplayServer::get_singleton()->has_feature(DisplayServerEnums::FEATURE_MOUSE)) {
+	} else if (DisplayServer::get_singleton()->has_feature(DisplayServerEnums::FEATURE_MOUSE) && !DisplayServer::get_singleton()->has_feature(DisplayServerEnums::FEATURE_EMBEDDED)) {
 		Transform2D xform = get_screen_transform_internal(true);
 		if (xform.determinant() == 0) {
 			// Screen transform can be non-invertible when the Window is minimized.
@@ -1997,7 +2013,8 @@ void Viewport::_gui_input_event(Ref<InputEvent> p_event) {
 							// Grabbing unhovered focus can cause issues when mouse is dragged
 							// with another button held down.
 							if (gui.mouse_over_hierarchy.has(control->get_instance_id())) {
-								// Hide the focus when it comes from a click.
+								// Don't play a sound when the focus comes from a click.
+								// Also, hide the focus when it comes from a click.
 								control->grab_focus(true);
 							}
 							break;
@@ -2313,8 +2330,13 @@ void Viewport::_gui_input_event(Ref<InputEvent> p_event) {
 
 		if (p_event->is_action_pressed(SNAME("ui_cancel"))) {
 			// Cancel tooltip timer or hide tooltip when pressing Escape (this is standard behavior in most applications).
+			Control *tooltip_control = gui.tooltip_control;
 			_gui_cancel_tooltip();
 			if (gui.tooltip_popup) {
+				// Some platforms send a mouse motion event when the tooltip is destroyed under the cursor.
+				// Remember the tooltip control, so that the tooltip timer is not immediately restarted
+				// by a mouse event triggered upon the tooltip closing.
+				gui.tooltip_control = tooltip_control;
 				// If a tooltip was hidden, prevent other actions associated with `ui_cancel` from occurring.
 				// For instance, this prevents the node from being deselected when pressing Escape
 				// to hide a documentation tooltip in the inspector.
@@ -2436,6 +2458,7 @@ void Viewport::_gui_input_event(Ref<InputEvent> p_event) {
 			}
 
 			if (next) {
+				play_theme_sound(next->get_theme_sound(SNAME("focus_sound")));
 				next->grab_focus();
 				set_input_as_handled();
 			} else if (show_focus && gui.hide_focus && gui.key_focus) {
@@ -2602,6 +2625,15 @@ void Viewport::_gui_remove_control(Control *p_control) {
 	}
 }
 
+void Viewport::play_theme_sound(const Ref<AudioStream> &p_stream) {
+	ERR_MAIN_THREAD_GUARD;
+	if (p_stream.is_null() || !get_tree()) {
+		return;
+	}
+
+	get_tree()->play_theme_sound(p_stream);
+}
+
 void Viewport::canvas_item_top_level_changed() {
 	_gui_update_mouse_over();
 }
@@ -2701,7 +2733,7 @@ void Viewport::_gui_update_mouse_over() {
 	}
 
 	// Send Mouse Enter notifications.
-	for (int i = needs_enter.size() - 1; i >= 0; i--) {
+	for (int i = (int)needs_enter.size() - 1; i >= 0; i--) {
 		Control *ctrl = ObjectDB::get_instance<Control>(needs_enter[i]);
 		if (ctrl) {
 			ctrl->notification(Control::NOTIFICATION_MOUSE_ENTER);
@@ -3391,7 +3423,7 @@ void Viewport::_update_mouse_over(Vector2 p_pos) {
 			gui.sending_mouse_enter_exit_notifications = true;
 
 			// Send Mouse Enter notifications to parents first.
-			for (int i = over_ancestors.size() - 1; i >= 0; i--) {
+			for (int i = (int)over_ancestors.size() - 1; i >= 0; i--) {
 				Control *ctrl = ObjectDB::get_instance<Control>(over_ancestors[i]);
 				if (ctrl) {
 					gui.mouse_over_hierarchy.push_back(over_ancestors[i]);
@@ -3600,7 +3632,8 @@ void Viewport::_push_shortcut_input_internal(const Ref<InputEvent> &p_event) {
 	ERR_FAIL_COND(!is_inside_tree());
 	get_tree()->_call_input_pause(shortcut_input_group, SceneTree::CALL_INPUT_TYPE_SHORTCUT_INPUT, p_event, this);
 
-	if (!propagate_shortcuts_to_parent || is_input_handled()) {
+	// Only InputEventKey needs to be propagated, since it's a per-window event.
+	if (!propagate_shortcuts_to_parent || Object::cast_to<InputEventKey>(*p_event) == nullptr || is_input_handled()) {
 		return;
 	}
 
@@ -3872,6 +3905,20 @@ void Viewport::set_use_taa(bool p_use_taa) {
 bool Viewport::is_using_taa() const {
 	ERR_READ_THREAD_GUARD_V(false);
 	return use_taa;
+}
+
+void Viewport::set_use_pathtracing(bool p_use_pathtracing) {
+	ERR_MAIN_THREAD_GUARD;
+	if (use_pathtracing == p_use_pathtracing) {
+		return;
+	}
+	use_pathtracing = p_use_pathtracing;
+	RS::get_singleton()->viewport_set_use_pathtracing(viewport, p_use_pathtracing);
+}
+
+bool Viewport::is_using_pathtracing() const {
+	ERR_READ_THREAD_GUARD_V(false);
+	return use_pathtracing;
 }
 
 void Viewport::set_use_debanding(bool p_use_debanding) {
@@ -4457,7 +4504,7 @@ bool Viewport::get_canvas_cull_mask_bit(uint32_t p_layer) const {
 	return (canvas_cull_mask & (1 << p_layer));
 }
 
-#ifdef TOOLS_ENABLED
+#ifdef DEBUG_ENABLED
 bool Viewport::is_visible_subviewport() const {
 	if (!is_sub_viewport()) {
 		return true;
@@ -4465,7 +4512,7 @@ bool Viewport::is_visible_subviewport() const {
 	SubViewportContainer *container = Object::cast_to<SubViewportContainer>(get_parent());
 	return container && container->is_visible_in_tree();
 }
-#endif // TOOLS_ENABLED
+#endif // DEBUG_ENABLED
 
 void Viewport::_update_audio_listener_2d() {
 	if (AudioServer::get_singleton()) {
@@ -5223,6 +5270,9 @@ void Viewport::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_use_taa", "enable"), &Viewport::set_use_taa);
 	ClassDB::bind_method(D_METHOD("is_using_taa"), &Viewport::is_using_taa);
 
+	ClassDB::bind_method(D_METHOD("set_use_pathtracing", "enable"), &Viewport::set_use_pathtracing);
+	ClassDB::bind_method(D_METHOD("is_using_pathtracing"), &Viewport::is_using_pathtracing);
+
 	ClassDB::bind_method(D_METHOD("set_use_debanding", "enable"), &Viewport::set_use_debanding);
 	ClassDB::bind_method(D_METHOD("is_using_debanding"), &Viewport::is_using_debanding);
 
@@ -5410,6 +5460,7 @@ void Viewport::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "msaa_3d", PROPERTY_HINT_ENUM, String::utf8("Disabled (Fastest),2× (Average),4× (Slow),8× (Slowest)")), "set_msaa_3d", "get_msaa_3d");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "screen_space_aa", PROPERTY_HINT_ENUM, "Disabled (Fastest),FXAA (Fast),SMAA (Average)"), "set_screen_space_aa", "get_screen_space_aa");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_taa"), "set_use_taa", "is_using_taa");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_pathtracing"), "set_use_pathtracing", "is_using_pathtracing");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_debanding"), "set_use_debanding", "is_using_debanding");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_occlusion_culling"), "set_use_occlusion_culling", "is_using_occlusion_culling");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "mesh_lod_threshold", PROPERTY_HINT_RANGE, "0,1024,0.1"), "set_mesh_lod_threshold", "get_mesh_lod_threshold");
@@ -5521,6 +5572,19 @@ void Viewport::_bind_methods() {
 	BIND_ENUM_CONSTANT(RENDER_INFO_RT_BLAS_REFITS);
 	BIND_ENUM_CONSTANT(RENDER_INFO_RT_TRIANGLES_BUILT);
 	BIND_ENUM_CONSTANT(RENDER_INFO_RT_TRIANGLES_REFIT);
+	BIND_ENUM_CONSTANT(RENDER_INFO_RT_DYNAMIC_REBAKES);
+	BIND_ENUM_CONSTANT(RENDER_INFO_RT_DYNAMIC_REBAKE_VERTICES);
+	BIND_ENUM_CONSTANT(RENDER_INFO_RT_CAPTURED_MESHES);
+	BIND_ENUM_CONSTANT(RENDER_INFO_RT_CAPTURED_VERTICES);
+	BIND_ENUM_CONSTANT(RENDER_INFO_RT_DYNAMIC_UPDATED);
+	BIND_ENUM_CONSTANT(RENDER_INFO_RT_DYNAMIC_HELD);
+	BIND_ENUM_CONSTANT(RENDER_INFO_RT_DYNAMIC_BUDGET_LIMITED);
+	BIND_ENUM_CONSTANT(RENDER_INFO_RT_PENDING_SURFACES);
+	BIND_ENUM_CONSTANT(RENDER_INFO_RT_SCRATCH_USED_KB);
+	BIND_ENUM_CONSTANT(RENDER_INFO_RT_SCRATCH_SIZE_KB);
+	BIND_ENUM_CONSTANT(RENDER_INFO_RT_SCRATCH_ROLLOVERS);
+	BIND_ENUM_CONSTANT(RENDER_INFO_RT_CAPTURE_ARENA_USED_KB);
+	BIND_ENUM_CONSTANT(RENDER_INFO_RT_CAPTURE_ARENA_SIZE_KB);
 	BIND_ENUM_CONSTANT(RENDER_INFO_MAX);
 
 	BIND_ENUM_CONSTANT(RENDER_INFO_TYPE_VISIBLE);
@@ -5560,7 +5624,7 @@ void Viewport::_bind_methods() {
 	BIND_ENUM_CONSTANT(DEBUG_DRAW_DLSS_RR_DIFFUSE_ALBEDO);
 	BIND_ENUM_CONSTANT(DEBUG_DRAW_DLSS_RR_SPECULAR_ALBEDO);
 	BIND_ENUM_CONSTANT(DEBUG_DRAW_DLSS_RR_NORMAL_ROUGHNESS);
-	BIND_ENUM_CONSTANT(DEBUG_DRAW_DLSS_RR_SPECULAR_HIT_DIST);
+	BIND_ENUM_CONSTANT(DEBUG_DRAW_DLSS_RR_SPECULAR_MOTION_VECTORS);
 	BIND_ENUM_CONSTANT(DEBUG_DRAW_RECONSTRUCTED_DEPTH);
 
 	BIND_ENUM_CONSTANT(DEFAULT_CANVAS_ITEM_TEXTURE_FILTER_NEAREST);
@@ -5918,7 +5982,7 @@ void Viewport::CameraOverride<T>::enable(Viewport *p_viewport, const T *p_curren
 	}
 
 	T *override_camera = memnew(T);
-	override_camera->set_name(vformat("Override%s", T ::get_class_static()));
+	override_camera->set_name(vformat("Override%s", T::get_class_static()));
 	p_viewport->add_child(override_camera, false, Node::INTERNAL_MODE_BACK);
 
 	override_camera->make_current();

@@ -44,6 +44,7 @@
 #include "servers/rendering/rendering_device_driver.h"
 #include "servers/rendering/rendering_device_enums.h"
 #include "servers/rendering/rendering_device_graph.h"
+#include "servers/rendering/rendering_device_rt_scratch_sizer.h"
 
 class RDTextureFormat;
 class RDTextureView;
@@ -276,6 +277,17 @@ public:
 	uint8_t *buffer_persistent_map_advance(RID p_buffer);
 	void buffer_flush(RID p_buffer);
 
+#ifdef DEV_ENABLED
+	struct BufferAddressRange {
+		RID buffer;
+		uint64_t address = 0;
+		uint64_t size = 0;
+
+		bool operator<(const BufferAddressRange &p_other) const { return address < p_other.address; }
+	};
+	void buffer_get_device_address_ranges(LocalVector<BufferAddressRange> &r_ranges);
+#endif
+
 private:
 	/******************/
 	/**** CALLBACK ****/
@@ -478,6 +490,7 @@ public:
 	bool texture_is_shared(RID p_texture);
 	bool texture_is_valid(RID p_texture);
 	TextureFormat texture_get_format(RID p_texture);
+	TextureSamples texture_get_nearest_supported_samples(const TextureFormat &p_format);
 	Size2i texture_size(RID p_texture);
 #ifndef DISABLE_DEPRECATED
 	uint64_t texture_get_native_handle(RID p_texture);
@@ -1246,6 +1259,8 @@ private:
 
 	bool pipeline_cache_enabled = false;
 	size_t pipeline_cache_size = 0;
+	size_t pipeline_cache_max_size = 0; // Bytes; from rendering/rendering_device/pipeline_cache/max_size_mb.
+	bool pipeline_cache_full = false; // Set once the cache outgrows pipeline_cache_max_size; saving stops.
 	String pipeline_cache_file_path;
 	WorkerThreadPool::TaskID pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 
@@ -1308,6 +1323,8 @@ public:
 
 	void update_pipeline_cache(bool p_closing = false);
 
+	_FORCE_INLINE_ bool is_pipeline_cache_enabled() const { return pipeline_cache_enabled; }
+
 private:
 	/****************/
 	/**** SCREEN ****/
@@ -1339,12 +1356,19 @@ private:
 		RDD::AccelerationStructureType type = {};
 		RDG::ResourceTracker *draw_tracker = nullptr;
 
-		// BLAS/TLAS are weakly linked, as opposed to RD dependencies.
+		// BLAS/TLAS links weak, unlike RD dependencies.
 		HashSet<RID> acceleration_structure_dependencies;
 		bool invalidated = true;
+		uint64_t build_serial = 0;
+		uint64_t size = 0;
 
-		// Scratch buffer used during build, owned by the AS.
+		// Tracked builds only; batches use acceleration_structure_scratch.
 		RDD::BufferID scratch_buffer;
+
+#ifdef DEV_ENABLED
+		// TLAS last built by acceleration_structure_build_batch(): the BLASes its instances reference.
+		LocalVector<RID> batch_blases;
+#endif
 
 		// --- Bottom Level ---
 		Vector<RDG::ResourceTracker *> draw_trackers;
@@ -1363,7 +1387,32 @@ private:
 		LocalVector<InstanceBuffer> instance_buffers;
 	};
 
+	struct AccelerationStructureScratch {
+		RDD::BufferID buffer;
+		uint64_t size = 0;
+		uint64_t max_size = 0;
+		uint64_t used = 0;
+		uint64_t batch_peak = 0;
+		uint32_t batch_rollovers = 0;
+		RenderingDeviceRTScratchSizer sizer;
+	};
+
+	struct AccelerationStructureBatch {
+		LocalVector<RDG::RecordedAccelerationStructureBuild> builds;
+		bool barrier_pending = false;
+	};
+
+	AccelerationStructureScratch acceleration_structure_scratch;
+	AccelerationStructureBatch acceleration_structure_batch;
+	uint64_t acceleration_structure_build_serial = 0;
+
+	bool _any_list_active() const;
 	Error _acceleration_structure_scratch_buffer_create(AccelerationStructure *p_acceleration_structure);
+	Error _acceleration_structure_scratch_grow(uint64_t p_size);
+	Error _acceleration_structure_scratch_reallocate(uint64_t p_size);
+	void _acceleration_structure_scratch_trim();
+	Error _acceleration_structure_batch_push(RDG::RecordedAccelerationStructureBuild &r_build);
+	Error _blas_batch_add(RID p_blas, bool p_refit);
 	void _blas_remove_tlas_dependencies(AccelerationStructure *p_blas, RID p_blas_id);
 	void _tlas_remove_blas_dependencies(AccelerationStructure *p_tlas, RID p_tlas_id);
 
@@ -1388,6 +1437,8 @@ public:
 			RID index_buffer;
 			uint32_t index_offset = 0;
 			uint32_t index_count = 0;
+			RID transform_buffer;
+			uint32_t transform_offset = 0;
 		};
 
 		// Procedural geometry: buffer of float3 (min, max) AABB pairs.
@@ -1415,6 +1466,7 @@ public:
 
 	RID blas_create(Span<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags);
 	RID tlas_create(uint32_t p_max_instance_count, BitField<AccelerationStructureFlagBits> p_flags);
+	bool acceleration_structure_is_valid(RID p_acceleration_structure);
 
 	typedef int64_t HitShaderBindingTableRange;
 
@@ -1431,7 +1483,29 @@ public:
 	Error blas_update(RID p_blas);
 	Error tlas_build(RID p_tlas, Span<AccelerationStructureInstance> p_instances);
 
+	struct TLASBuild {
+		RID tlas;
+		Span<AccelerationStructureInstance> instances;
+	};
+
+	Error acceleration_structure_build_batch(Span<RID> p_blas_builds, Span<RID> p_blas_refits, Span<TLASBuild> p_tlas_builds);
+
+	struct AccelerationStructureScratchUsage {
+		uint64_t used = 0;
+		uint64_t size = 0;
+		uint32_t rollovers = 0;
+	};
+	AccelerationStructureScratchUsage acceleration_structure_get_scratch_usage() const;
+	void untracked_barrier();
+#ifdef DEV_ENABLED
+	void tlas_get_stale_blases(RID p_tlas, LocalVector<RID> &r_stale);
+#endif
+
 private:
+	Error _tlas_validate_instances(const AccelerationStructure *p_tlas, Span<AccelerationStructureInstance> p_instances);
+	Error _tlas_batch_add(RID p_tlas, Span<AccelerationStructureInstance> p_instances);
+	Error _tlas_write_instances(AccelerationStructure *p_tlas, RID p_tlas_id, Span<AccelerationStructureInstance> p_instances, LocalVector<RDG::ResourceTracker *> *r_blas_trackers, RDG::RecordedAccelerationStructureBuild &r_build);
+
 	/**********************************/
 	/**** HIT SHADER BINDING TABLE ****/
 	/**********************************/
@@ -1666,7 +1740,6 @@ public:
 	void raytracing_list_bind_raytracing_pipeline(RaytracingListID p_list, RID p_raytracing_pipeline);
 	void raytracing_list_bind_uniform_set(RaytracingListID p_list, RID p_uniform_set, uint32_t p_index);
 	void raytracing_list_set_push_constant(RaytracingListID p_list, const void *p_data, uint32_t p_data_size);
-	void raytracing_list_add_buffer_dependency(RaytracingListID p_list, RID p_buffer, bool p_writable = false);
 	void raytracing_list_trace_rays(RaytracingListID p_list, uint32_t p_raygen_shader_index, RID p_hit_sbt, uint32_t p_width, uint32_t p_height, uint32_t p_depth);
 	void raytracing_list_end();
 
@@ -1692,6 +1765,7 @@ private:
 			RID pipeline_shader;
 			RDD::ShaderID pipeline_shader_driver_id;
 			uint32_t pipeline_shader_layout_hash = 0;
+			uint32_t pipeline_push_constant_size = 0;
 			uint32_t local_group_size[3] = { 0, 0, 0 };
 			uint8_t push_constant_data[MAX_PUSH_CONSTANT_SIZE] = {};
 			uint32_t push_constant_size = 0;
@@ -1793,6 +1867,7 @@ private:
 	bool _dependencies_make_mutable(RID p_id, RDG::ResourceTracker *p_resource_tracker);
 
 	RenderingDeviceGraph draw_graph;
+	String draw_command_label_prefix;
 
 #ifdef DEBUG_ENABLED
 	bool draw_graph_reorder_commands = true;
@@ -1919,6 +1994,9 @@ private:
 
 	SafeNumeric<uint64_t> texture_memory;
 	SafeNumeric<uint64_t> buffer_memory;
+	SafeNumeric<uint64_t> blas_memory;
+	SafeNumeric<uint64_t> tlas_memory;
+	SafeNumeric<uint64_t> &_acceleration_structure_memory(RDD::AccelerationStructureType p_type) { return p_type == RDD::ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL ? tlas_memory : blas_memory; }
 
 protected:
 	void execute_chained_cmds(bool p_present_swap_chain,
@@ -1982,7 +2060,9 @@ public:
 	enum MemoryType {
 		MEMORY_TEXTURES,
 		MEMORY_BUFFERS,
-		MEMORY_TOTAL
+		MEMORY_TOTAL,
+		MEMORY_BLAS,
+		MEMORY_TLAS,
 	};
 
 	uint64_t get_memory_usage(MemoryType p_type) const;
@@ -1994,6 +2074,7 @@ public:
 	void _draw_command_begin_label(String p_label_name, const Color &p_color = Color(1, 1, 1, 1));
 	void draw_command_begin_label(const Span<char> p_label_name, const Color &p_color = Color(1, 1, 1, 1));
 	void draw_command_end_label();
+	void draw_command_set_label_prefix(const String &p_prefix);
 
 	String get_device_vendor_name() const;
 	String get_device_name() const;
@@ -2041,6 +2122,7 @@ private:
 	RID _texture_create_shared(const Ref<RDTextureView> &p_view, RID p_with_texture);
 	RID _texture_create_shared_from_slice(const Ref<RDTextureView> &p_view, RID p_with_texture, uint32_t p_layer, uint32_t p_mipmap, uint32_t p_mipmaps = 1, TextureSliceType p_slice_type = TEXTURE_SLICE_2D, uint32_t p_layers = 0);
 	Ref<RDTextureFormat> _texture_get_format(RID p_rd_texture);
+	TextureSamples _texture_get_nearest_supported_samples(const Ref<RDTextureFormat> &p_format);
 
 	FramebufferFormatID _framebuffer_format_create(const TypedArray<RDAttachmentFormat> &p_attachments, uint32_t p_view_count);
 	FramebufferFormatID _framebuffer_format_create_multipass(const TypedArray<RDAttachmentFormat> &p_attachments, const TypedArray<RDFramebufferPass> &p_passes, uint32_t p_view_count);

@@ -55,6 +55,15 @@
 #include "drivers/streamline/streamline_context.h"
 #endif
 
+// No RenderingDevice exists under the Compatibility renderer.
+static void _set_gpu_label_prefix(const String &p_prefix) {
+#ifdef RD_ENABLED
+	if (RD::get_singleton()) {
+		RD::get_singleton()->draw_command_set_label_prefix(p_prefix);
+	}
+#endif
+}
+
 static Transform2D _canvas_get_transform(RendererViewport::Viewport *p_viewport, RendererCanvasCull::Canvas *p_canvas, RendererViewport::Viewport::CanvasData *p_canvas_data, const Vector2 &p_vp_size) {
 	Transform2D xf = p_viewport->global_transform;
 
@@ -282,6 +291,15 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 					break;
 			}
 
+#ifdef STREAMLINE_ENABLED
+			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS) {
+				if (StreamlineContext::get().dlss_clamp_render_size(target_width, target_height, render_width, render_height)) {
+					WARN_PRINT_ONCE(vformat("DLSS does not support the requested 3D resolution scale. Clamping the internal resolution to %dx%d.", render_width, render_height));
+					scaling_3d_scale = (float)render_width / (float)target_width;
+				}
+			}
+#endif
+
 			uint32_t jitter_phase_count = 0;
 			if (scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
 				// Implementation has been copied from ffxFsr2GetJitterPhaseCount.
@@ -323,13 +341,6 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
 #ifndef _3D_DISABLED
 	RENDER_TIMESTAMP("> Render 3D Scene");
 
-	Ref<XRInterface> xr_interface;
-#ifndef XR_DISABLED
-	if (p_viewport->use_xr && XRServer::get_singleton() != nullptr) {
-		xr_interface = XRServer::get_singleton()->get_primary_interface();
-	}
-#endif // XR_DISABLED
-
 	if (p_viewport->use_occlusion_culling) {
 		if (p_viewport->occlusion_buffer_dirty) {
 			float aspect = p_viewport->size.aspect();
@@ -346,7 +357,7 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
 	}
 
 	float screen_mesh_lod_threshold = p_viewport->mesh_lod_threshold / float(p_viewport->size.width);
-	RSG::scene->render_camera(p_viewport->render_buffers, p_viewport->camera, p_viewport->scenario, p_viewport->self, p_viewport->internal_size, p_viewport->jitter_phase_count, screen_mesh_lod_threshold, p_viewport->shadow_atlas, xr_interface, p_viewport->window_output_max_value, &p_viewport->render_info);
+	RSG::scene->render_camera(p_viewport->render_buffers, p_viewport->camera, p_viewport->scenario, p_viewport->self, p_viewport->internal_size, p_viewport->jitter_phase_count, screen_mesh_lod_threshold, p_viewport->shadow_atlas, p_viewport->window_output_max_value, &p_viewport->render_info);
 
 	RENDER_TIMESTAMP("< Render 3D Scene");
 #endif // _3D_DISABLED
@@ -402,6 +413,14 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 	}
 
 	bool can_draw_3d = RSG::scene->is_camera(p_viewport->camera) && !p_viewport->disable_3d;
+
+#ifndef XR_DISABLED
+#if DEBUG_ENABLED
+	if (p_viewport->use_xr && !RSG::scene->is_xr_camera(p_viewport->camera)) {
+		WARN_PRINT("Viewport marked with use_xr but current camera is not an XRCamera3D");
+	}
+#endif
+#endif
 
 	if ((scenario_draw_canvas_bg || can_draw_3d) && !p_viewport->render_buffers.is_valid()) {
 		//wants to draw 3D but there is no render buffer, create
@@ -889,6 +908,7 @@ void RendererViewport::draw_viewports(bool p_swap_buffers) {
 		}
 
 		RENDER_TIMESTAMP("> Render Viewport " + itos(i));
+		_set_gpu_label_prefix(vp->debug_name.is_empty() ? "Viewport " + itos(i) : vp->debug_name);
 
 		RSG::texture_storage->render_target_set_as_unused(vp->render_target);
 #ifndef XR_DISABLED
@@ -912,7 +932,21 @@ void RendererViewport::draw_viewports(bool p_swap_buffers) {
 					_viewport_set_force_motion_vectors(vp, false);
 				}
 
-				RSG::texture_storage->render_target_set_render_region(vp->render_target, xr_interface->get_render_region());
+				Rect2i region = xr_interface->get_render_region();
+
+				if (vp->size != vp->internal_size) {
+					region.size.width = region.size.width / double(vp->size.width) * double(vp->internal_size.width);
+					region.size.height = region.size.height / double(vp->size.height) * double(vp->internal_size.height);
+					region.position.x = region.position.x / double(vp->size.width) * double(vp->internal_size.width);
+					region.position.y = region.position.y / double(vp->size.height) * double(vp->internal_size.height);
+				}
+
+				// Sometimes the openxr swapchain has been recreated but the viewport has not been
+				// reconfigured yet, though they should be by the next frame.
+				ERR_CONTINUE_MSG(Size2i(xr_interface->get_render_target_size()) != vp->size,
+						"XR viewport has not been resized to the XR render target size yet, skipping this frame.");
+
+				RSG::texture_storage->render_target_set_render_region(vp->render_target, region);
 
 				// render...
 				RSG::scene->set_debug_draw_mode(vp->debug_draw);
@@ -975,6 +1009,7 @@ void RendererViewport::draw_viewports(bool p_swap_buffers) {
 			vp->update_mode = RSE::VIEWPORT_UPDATE_DISABLED;
 		}
 
+		_set_gpu_label_prefix(String());
 		RENDER_TIMESTAMP("< Render Viewport " + itos(i));
 
 		// 3D render info.
@@ -1034,6 +1069,7 @@ void RendererViewport::viewport_set_use_xr(RID p_viewport, bool p_use_xr) {
 	// re-configured when enabling XR in draw_viewports().
 	if (!p_use_xr) {
 		viewport->view_count = 1;
+		RSG::texture_storage->render_target_set_render_region(viewport->render_target, Rect2i());
 		_configure_3d_render_buffers(viewport);
 	}
 }
@@ -1484,6 +1520,18 @@ void RendererViewport::viewport_set_screen_space_aa(RID p_viewport, RSE::Viewpor
 	_configure_3d_render_buffers(viewport);
 }
 
+void RendererViewport::viewport_set_use_pathtracing(RID p_viewport, bool p_use_pathtracing) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	viewport->use_pathtracing = p_use_pathtracing;
+}
+
+bool RendererViewport::viewport_get_use_pathtracing(RID p_viewport) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, true);
+	return viewport->use_pathtracing;
+}
+
 void RendererViewport::viewport_set_use_taa(RID p_viewport, bool p_use_taa) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
@@ -1699,6 +1747,12 @@ void RendererViewport::viewport_set_vrs_texture(RID p_viewport, RID p_texture) {
 
 	RSG::texture_storage->render_target_set_vrs_texture(viewport->render_target, p_texture);
 	_configure_3d_render_buffers(viewport);
+}
+
+void RendererViewport::viewport_set_debug_name(RID p_viewport, const String &p_name) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	viewport->debug_name = p_name;
 }
 
 bool RendererViewport::free(RID p_rid) {

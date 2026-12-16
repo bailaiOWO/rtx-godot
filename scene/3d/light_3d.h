@@ -58,6 +58,7 @@ public:
 		PARAM_SHADOW_BLUR = RSE::LIGHT_PARAM_SHADOW_BLUR,
 		PARAM_TRANSMITTANCE_BIAS = RSE::LIGHT_PARAM_TRANSMITTANCE_BIAS,
 		PARAM_INTENSITY = RSE::LIGHT_PARAM_INTENSITY,
+		PARAM_CONTACT_SHADOW_BLUR = RSE::LIGHT_PARAM_CONTACT_SHADOW_BLUR,
 		PARAM_MAX = RSE::LIGHT_PARAM_MAX
 	};
 
@@ -75,6 +76,7 @@ private:
 	bool reverse_cull = false;
 	uint32_t cull_mask = 0;
 	uint32_t shadow_caster_mask = 0xFFFFFFFF;
+	BitField<RSE::ShadowRenderer> shadow_renderers = RSE::SHADOW_RENDERER_ALL;
 	bool distance_fade_enabled = false;
 	real_t distance_fade_begin = 40.0;
 	real_t distance_fade_shadow = 50.0;
@@ -86,6 +88,7 @@ private:
 	Ref<Texture2D> projector;
 	Color correlated_color = Color(1.0, 1.0, 1.0);
 	float temperature = 6500.0;
+	bool allow_contact_shadows = true;
 	// bind helpers
 
 	virtual void owner_changed_notify() override;
@@ -137,6 +140,12 @@ public:
 
 	void set_shadow_caster_mask(uint32_t p_caster_mask);
 	uint32_t get_shadow_caster_mask() const;
+
+	void set_shadow_renderers(BitField<RSE::ShadowRenderer> p_renderers);
+	BitField<RSE::ShadowRenderer> get_shadow_renderers() const;
+
+	void set_allow_contact_shadows(bool p_enable);
+	bool get_allow_contact_shadows() const;
 
 	void set_bake_mode(BakeMode p_mode);
 	BakeMode get_bake_mode() const;

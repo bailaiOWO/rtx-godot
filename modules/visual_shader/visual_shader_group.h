@@ -71,6 +71,9 @@ private:
 protected:
 	static void _bind_methods();
 
+	// Necessary for the debugger to forward changes to a running project.
+	virtual void _resource_path_changed() override;
+
 	void _queue_update();
 	void _emit_pending_change();
 
@@ -144,7 +147,7 @@ public:
 	TypedArray<Dictionary> _get_node_connections() const;
 	void get_node_connections(List<ShaderGraph::Connection> *r_connections) const;
 
-	String generate_preview_shader(int p_node, int p_port, Vector<ShaderGraph::DefaultTextureParam> &r_default_tex_params) const;
+	String generate_preview_shader(int p_node, int p_port, ShaderGraph::Type p_type, Shader::Mode p_mode, Vector<ShaderGraph::DefaultTextureParam> &r_default_tex_params) const;
 
 	void create_default_nodes();
 
@@ -156,7 +159,8 @@ class VisualShaderNodeGroup : public VisualShaderNode {
 
 	Ref<VisualShaderGroup> group;
 
-	void _emit_changed();
+	void _update_default_input_values();
+	void _on_group_changed();
 	bool _has_incompatible_nodes(Shader::Mode p_mode, VisualShader::Type p_type) const;
 
 protected:

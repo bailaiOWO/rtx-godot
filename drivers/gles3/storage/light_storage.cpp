@@ -89,6 +89,7 @@ void LightStorage::_light_initialize(RID p_light, RSE::LightType p_type) {
 	light.param[RSE::LIGHT_PARAM_SHADOW_PANCAKE_SIZE] = 20.0;
 	light.param[RSE::LIGHT_PARAM_TRANSMITTANCE_BIAS] = 0.05;
 	light.param[RSE::LIGHT_PARAM_INTENSITY] = p_type == RSE::LIGHT_DIRECTIONAL ? 100000.0 : 1000.0;
+	light.param[RSE::LIGHT_PARAM_CONTACT_SHADOW_BLUR] = 1.0;
 
 	light_owner.initialize_rid(p_light, light);
 }
@@ -169,6 +170,13 @@ void LightStorage::light_set_param(RID p_light, RSE::LightParam p_param, float p
 				light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT_SOFT_SHADOW_AND_PROJECTOR);
 			}
 		} break;
+		case RSE::LIGHT_PARAM_SHADOW_OPACITY: {
+			if (is_shadow_opacity_visible(light->param[p_param]) != is_shadow_opacity_visible(p_value)) {
+				// Toggles whether the shadow is rendered at all.
+				light->version++;
+				light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
+			}
+		} break;
 		default: {
 		}
 	}
@@ -244,6 +252,16 @@ uint32_t LightStorage::light_get_shadow_caster_mask(RID p_light) const {
 	ERR_FAIL_NULL_V(light, 0);
 
 	return light->shadow_caster_mask;
+}
+
+void LightStorage::light_set_shadow_renderers(RID p_light, BitField<RSE::ShadowRenderer> p_renderers) {
+	Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL(light);
+
+	light->shadow_renderers = uint32_t(p_renderers) & RSE::SHADOW_RENDERER_ALL;
+
+	light->version++;
+	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
 }
 
 void LightStorage::light_set_distance_fade(RID p_light, bool p_enabled, float p_begin, float p_shadow, float p_length) {

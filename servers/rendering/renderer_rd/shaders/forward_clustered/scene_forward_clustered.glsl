@@ -5,8 +5,13 @@
 #VERSION_DEFINES
 
 /* Include half precision types. */
+#include "../billboard_inc.glsl"
 #include "../half_inc.glsl"
 #include "scene_forward_clustered_inc.glsl"
+
+#ifdef MODE_RT_CAPTURE
+#include "rt_capture_inc.glsl"
+#endif
 
 #define SHADER_IS_SRGB false
 #define SHADER_SPACE_FAR 0.0
@@ -446,6 +451,10 @@ void vertex_shader(vec3 vertex_input,
 	float point_size = 1.0;
 #endif
 
+#ifdef BILLBOARD_RENDER_MODE_USED
+	billboard_apply_render_modes(modelview, modelview_normal, read_view_matrix, scene_data.main_cam_inv_view_matrix, inv_view_matrix, projection_matrix, instance_custom, OUTPUT_IS_MULTIVIEW);
+#endif
+
 	{
 #CODE : VERTEX
 	}
@@ -484,6 +493,10 @@ void vertex_shader(vec3 vertex_input,
 	binormal = (read_view_matrix * vec4(binormal, 0.0)).xyz;
 	tangent = (read_view_matrix * vec4(tangent, 0.0)).xyz;
 #endif
+#endif
+
+#ifdef MODE_RT_CAPTURE
+	rt_capture_store(vertex, normal, tangent, binormal, sc_multimesh() && rt_capture_is_non_finite(matrix[3].xyz));
 #endif
 
 	vertex_interp = vertex;
@@ -882,7 +895,7 @@ void main() {
 
 /* Varyings */
 
-#if defined(TEXTURE_STREAMING) && !defined(MODE_RENDER_DEPTH) && (defined(UV_USED) || defined(STREAMING_UV_USED))
+#if defined(TEXTURE_STREAMING) && !defined(MODE_RENDER_DEPTH) && (defined(UV_USED) || defined(STREAMING_LOD_USED))
 // Since material feedback writes to a ssbo buffer, early fragment tests likely get disabled by the
 // driver so unless we want really bad performance, we need to force enable it again.
 //
@@ -915,8 +928,10 @@ layout(location = 2) in vec4 color_interp;
 layout(location = 3) in vec2 uv_interp;
 #endif
 
-#if defined(TEXTURE_STREAMING)
-vec2 streaming_uv;
+#include "../scene_forward_streaming_inc.glsl"
+
+#ifdef STREAMING_LOD_USED
+float streaming_lod = 32.0; // Defaults to value past the coursest quality.
 #endif
 
 #if defined(UV2_USED) || defined(USE_LIGHTMAP)
@@ -986,6 +1001,15 @@ layout(location = 14) in vec2 point_coord_interp;
 #define global_time scene_data_block.data.time
 #define global_prev_time scene_data_block.prev_data.time
 
+// SCENE_DEPTH: opaque scene depth at this fragment (pre-transparent depth copy).
+float scene_depth_fetch() {
+#if defined(USE_MULTIVIEW) && !defined(MODE_RENDER_DEPTH)
+	return texelFetch(multiviewSampler(depth_buffer, SAMPLER_NEAREST_CLAMP), ivec3(ivec2(gl_FragCoord.xy), ViewIndex), 0).r;
+#else
+	return texelFetch(sampler2D(depth_buffer, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r;
+#endif
+}
+
 #if defined(ENABLE_SSS) && defined(ENABLE_TRANSMITTANCE)
 //both required for transmittance to be enabled
 #define LIGHT_TRANSMITTANCE_USED
@@ -1027,6 +1051,10 @@ layout(location = 1) out uvec2 voxel_gi_buffer;
 
 layout(location = 0) out vec4 diffuse_buffer; //diffuse (rgb) and roughness
 layout(location = 1) out vec4 specular_buffer; //specular and SSS (subsurface scatter)
+#elif defined(MODE_OIT)
+
+layout(location = 0) out vec4 oit_accum_buffer; // weighted premultiplied color (rgb), weight sum (a)
+layout(location = 1) out float oit_reveal_buffer; // alpha, blended into the revealage product
 #else
 
 layout(location = 0) out vec4 frag_color;
@@ -1047,12 +1075,15 @@ layout(location = 2) out vec2 motion_vector;
 #define SPECULAR_SCHLICK_GGX
 #endif
 
+#include "../material_inputs_inc.glsl"
 #include "../scene_forward_gi_inc.glsl"
 #include "../scene_forward_lights_inc.glsl"
 
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 
 #ifndef MODE_RENDER_DEPTH
+
+#include "../volumetric_fog_sampling_inc.glsl"
 
 vec4 volumetric_fog_process(vec2 screen_uv, float z) {
 	vec3 fog_pos = vec3(screen_uv, z * implementation_data.volumetric_fog_inv_length);
@@ -1062,7 +1093,7 @@ vec4 volumetric_fog_process(vec2 screen_uv, float z) {
 		fog_pos.z = pow(fog_pos.z, implementation_data.volumetric_fog_detail_spread);
 	}
 
-	return texture(sampler3D(volumetric_fog_texture, SAMPLER_LINEAR_CLAMP), fog_pos);
+	return volumetric_fog_sample(volumetric_fog_texture, volumetric_fog_noise, SAMPLER_LINEAR_CLAMP, fog_pos, sc_volumetric_fog_sampling(), uvec2(gl_FragCoord.xy), scene_data_block.data.frame_number);
 }
 
 vec3 fog_get_directional_color(uint index) {
@@ -1161,6 +1192,7 @@ void fragment_shader(in SceneData scene_data) {
 	float metallic_highp = 0.0;
 	float specular = 0.5;
 	vec3 emission = vec3(0.0);
+	float emission_indirect = 1.0;
 	float roughness_highp = 1.0;
 	float rim = 0.0;
 	float rim_tint = 0.0;
@@ -1326,34 +1358,33 @@ void fragment_shader(in SceneData scene_data) {
 #endif // MODE_RENDER_MATERIAL
 #endif // ALPHA_SCISSOR_USED
 
-#if defined(UV_USED) || defined(STREAMING_UV_USED)
+#if defined(UV_USED) || defined(STREAMING_LOD_USED)
 #if defined(TEXTURE_STREAMING)
 #if !defined(MODE_RENDER_DEPTH)
 	if (sc_material_feedback()) {
-// When STREAMING_UV_USED is not used just use normal UVs.
-#if !defined(STREAMING_UV_USED)
-		streaming_uv = uv_interp;
-#endif
 		// Instance has materials which require feedback.
-		vec2 uv_dx = dFdx(streaming_uv);
-		vec2 uv_dy = dFdy(streaming_uv);
+#if !defined(STREAMING_LOD_USED)
+		vec2 uv_ddx = dFdx(uv_interp);
+		vec2 uv_ddy = dFdy(uv_interp);
+#if defined(UV2_USED)
+		vec2 uv2_ddx = dFdx(uv2_interp);
+		vec2 uv2_ddy = dFdy(uv2_interp);
+#endif
+#CODE : TEXTURE_FOOTPRINT
+#endif
 
 		if (!gl_HelperInvocation) {
+#if defined(STREAMING_LOD_USED)
+			// The shader supplied the level itself.
+			float footprint_sq = streaming_footprint_sq_from_lod(streaming_lod);
+#else
 			// Calculate the mip level needed for the current fragment based on UV derivatives.
-			float px_sq = dot(uv_dx, uv_dx);
-			float py_sq = dot(uv_dy, uv_dy);
-			float min_sq = min(px_sq, py_sq);
-			float max_sq = max(px_sq, py_sq);
+			float footprint_sq = streaming_footprint_sq(uv_ddx, uv_ddy);
+#endif
 
-			// Anisotropic filtering allows using the mip level of the minor axis (min_sq),
-			// but limited by the max anisotropy (usually 16x).
-			// If the anisotropy ratio exceeds 16, we are forced to use a lower res mip.
-			const float MAX_ANISOTROPY = 16.0;
-			float lod_sq = max(min_sq, max_sq / (MAX_ANISOTROPY * MAX_ANISOTROPY));
-
-			// Bitwise NOT inverts the ordering so that smaller lod_sq (higher quality)
+			// Bitwise NOT inverts the ordering so that smaller footprint_sq (higher quality)
 			// maps to larger uint values, allowing atomicMax with a 0-cleared buffer.
-			uint required_mip = ~floatBitsToUint(lod_sq);
+			uint required_mip = ~floatBitsToUint(footprint_sq);
 
 			// Reduce atomic contention using subgroup operations.
 			// Find maximum inverted mip level across all invocations in the subgroup, then only
@@ -1369,7 +1400,7 @@ void fragment_shader(in SceneData scene_data) {
 	}
 #endif // MODE_RENDER_DEPTH
 #endif // TEXTURE_STREAMING
-#endif // UV_USED || STREAMING_UV_USED
+#endif // UV_USED || STREAMING_LOD_USED
 
 // alpha hash can be used in unison with alpha antialiasing
 #ifdef ALPHA_HASH_USED
@@ -1461,6 +1492,7 @@ void fragment_shader(in SceneData scene_data) {
 #ifndef MODE_RENDER_DEPTH
 
 #ifndef FOG_DISABLED
+	vec4 volumetric_fog = vec4(0.0, 0.0, 0.0, 1.0);
 #ifndef CUSTOM_FOG_USED
 	// fog must be processed as early as possible and then packed.
 	// to maximize VGPR usage
@@ -1475,9 +1507,9 @@ void fragment_shader(in SceneData scene_data) {
 
 	if (implementation_data.volumetric_fog_enabled) {
 #ifdef USE_MULTIVIEW
-		vec4 volumetric_fog = volumetric_fog_process(combined_uv, -vertex.z);
+		volumetric_fog = volumetric_fog_process(combined_uv, -vertex.z);
 #else
-		vec4 volumetric_fog = volumetric_fog_process(screen_uv, -vertex.z);
+		volumetric_fog = volumetric_fog_process(screen_uv, -vertex.z);
 #endif
 		vec4 res = vec4(0.0);
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
@@ -1502,6 +1534,14 @@ void fragment_shader(in SceneData scene_data) {
 	fog.rgb *= fog.a;
 	fog.a = 1.0 - fog.a;
 #endif //!CUSTOM_FOG_USED
+
+	if (bool(scene_data.flags & (SCENE_DATA_FLAGS_DEBUG_VOLUMETRIC_FOG | SCENE_DATA_FLAGS_DEBUG_VOLUMETRIC_FOG_TRANSMITTANCE))) {
+		vec3 debug_color = vec3(1.0, 0.0, 1.0);
+		if (implementation_data.volumetric_fog_enabled) {
+			debug_color = bool(scene_data.flags & SCENE_DATA_FLAGS_DEBUG_VOLUMETRIC_FOG) ? volumetric_fog.rgb : vec3(volumetric_fog.a);
+		}
+		fog = vec4(debug_color, 0.0);
+	}
 
 	uint fog_rg = packHalf2x16(fog.rg);
 	uint fog_ba = packHalf2x16(fog.ba);
@@ -1540,7 +1580,9 @@ void fragment_shader(in SceneData scene_data) {
 		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
 		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
 
-		for (uint i = item_from; i < item_to; i++) {
+		// Decals are sorted nearest first (index 0 on top), so blend from the highest index down.
+		for (uint word = item_to; word > item_from; word--) {
+			uint i = word - 1;
 			uint mask = cluster_buffer.data[cluster_decal_offset + i];
 			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
 
@@ -1659,6 +1701,8 @@ void fragment_shader(in SceneData scene_data) {
 	emission *= scene_data.emissive_exposure_normalization;
 #endif
 
+#include "material_debug_capture_inc.glsl"
+
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 
 #ifndef AMBIENT_LIGHT_DISABLED
@@ -1707,6 +1751,8 @@ void fragment_shader(in SceneData scene_data) {
 		indirect_specular_light *= scene_data.IBL_exposure_normalization;
 		indirect_specular_light *= horizon * horizon;
 		indirect_specular_light *= scene_data.ambient_light_color_energy.a;
+	} else if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_COLOR)) {
+		indirect_specular_light = scene_data.reflection_color.rgb;
 	}
 
 #if defined(CUSTOM_RADIANCE_USED)
@@ -1765,6 +1811,8 @@ void fragment_shader(in SceneData scene_data) {
 
 #endif //USE_RADIANCE_OCTMAP_ARRAY
 		cc_specular_light += clearcoat_light * scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a;
+	} else if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_COLOR)) {
+		cc_specular_light = scene_data.reflection_color.rgb;
 	}
 #endif // LIGHT_CLEARCOAT_USED
 #endif // !AMBIENT_LIGHT_DISABLED
@@ -1881,7 +1929,7 @@ void fragment_shader(in SceneData scene_data) {
 								transmittance_color,
 								transmittance_depth,
 								transmittance_boost,
-								transmittance_z,
+								0.0,
 #endif
 #ifdef LIGHT_RIM_USED
 								rim, rim_tint,
@@ -2593,6 +2641,18 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 
 #undef BIAS_FUNC
+
+					//process sscs
+					if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS) && directional_lights.data[i].sscs_index != 0xFFFFFFFF) {
+#ifdef USE_MULTIVIEW
+						float sscs_layer = float(directional_lights.data[i].sscs_index * 2u + uint(ViewIndex));
+#else
+					float sscs_layer = float(directional_lights.data[i].sscs_index);
+#endif // USE_MULTIVIEW
+						float sscs_shadow = textureLod(sampler2DArray(sscs_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, sscs_layer), 0.0).r;
+
+						shadow = min(shadow, sscs_shadow);
+					}
 				} // shadows
 
 				if (i < 4) {
@@ -2993,6 +3053,7 @@ void fragment_shader(in SceneData scene_data) {
 		imageAtomicOr(geom_facing_grid, grid_pos, facing_bits); //store facing bits
 #endif
 
+		emission *= emission_indirect;
 		if (length(emission) > 0.001) {
 			float lumas[6];
 			vec3 light_total = vec3(0);
@@ -3110,6 +3171,8 @@ void fragment_shader(in SceneData scene_data) {
 	fog = vec4(unpackHalf2x16(fog_rg), unpackHalf2x16(fog_ba));
 #endif //!FOG_DISABLED
 
+#include "material_debug_apply_inc.glsl"
+
 #ifdef MODE_SEPARATE_SPECULAR
 
 #ifdef MODE_UNSHADED
@@ -3132,6 +3195,10 @@ void fragment_shader(in SceneData scene_data) {
 
 #else //MODE_SEPARATE_SPECULAR
 
+#ifdef MODE_OIT
+	vec4 frag_color; // Local; converted to the weighted OIT outputs below.
+#endif
+
 	alpha *= scene_data.pass_alpha_multiplier;
 
 #ifdef MODE_UNSHADED
@@ -3148,6 +3215,15 @@ void fragment_shader(in SceneData scene_data) {
 #if defined(PREMUL_ALPHA_USED) && !defined(MODE_RENDER_DEPTH)
 	frag_color.rgb *= premul_alpha;
 #endif //PREMUL_ALPHA_USED
+
+#ifdef MODE_OIT
+	// Weighted-blended OIT, McGuire/Bavoil eq. 10: post-projection depth,
+	// scene-scale independent. Reverse-Z, so the near-weight is d^3 directly.
+	// Path-traced transparency uses bounded peeling instead of this weight.
+	float oit_weighted_alpha = alpha * max(0.01, 3000.0 * pow(gl_FragCoord.z, 3.0));
+	oit_accum_buffer = vec4(frag_color.rgb * oit_weighted_alpha, oit_weighted_alpha);
+	oit_reveal_buffer = alpha;
+#endif //MODE_OIT
 
 #endif //MODE_SEPARATE_SPECULAR
 

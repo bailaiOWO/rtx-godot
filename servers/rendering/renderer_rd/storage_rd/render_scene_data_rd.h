@@ -86,6 +86,8 @@ public:
 	float time;
 	float time_step;
 
+	uint32_t frame_number = 0; ///< Monotonic frame counter, unlike taa_frame_count which wraps with the jitter cycle.
+
 	virtual Transform3D get_cam_transform() const override;
 	virtual Projection get_cam_projection() const override;
 
@@ -105,15 +107,22 @@ private:
 	enum SceneDataFlags {
 		SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT = 1 << 0,
 		SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP = 1 << 1,
-		SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP = 1 << 2,
-		SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER = 1 << 3,
-		SCENE_DATA_FLAGS_USE_FOG = 1 << 4,
-		SCENE_DATA_FLAGS_USE_UV2_MATERIAL = 1 << 5,
-		SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS = 1 << 6,
-		SCENE_DATA_FLAGS_IN_SHADOW_PASS = 1 << 7, // Only used by Forward+ renderer.
-		SCENE_DATA_FLAGS_USE_DEPTH_FOG = 1 << 8,
+		SCENE_DATA_FLAGS_USE_REFLECTION_COLOR = 1 << 2,
+		SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP = 1 << 3,
+		SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER = 1 << 4,
+		SCENE_DATA_FLAGS_USE_FOG = 1 << 5,
+		SCENE_DATA_FLAGS_USE_UV2_MATERIAL = 1 << 6,
+		SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS = 1 << 7,
+		SCENE_DATA_FLAGS_IN_SHADOW_PASS = 1 << 8, // Only used by Forward+ renderer.
+		SCENE_DATA_FLAGS_USE_DEPTH_FOG = 1 << 9,
+		SCENE_DATA_FLAGS_DEBUG_VOLUMETRIC_FOG = 1 << 10,
+		SCENE_DATA_FLAGS_DEBUG_VOLUMETRIC_FOG_TRANSMITTANCE = 1 << 11,
 		SCENE_DATA_FLAGS_MAX
 	};
+
+	// Must match Environment::RT_DEBUG_VOLUMETRIC_FOG(_TRANSMITTANCE), shared with the path tracer.
+	static constexpr int DEBUG_MODE_VOLUMETRIC_FOG = 25;
+	static constexpr int DEBUG_MODE_VOLUMETRIC_FOG_TRANSMITTANCE = 26;
 
 	// This struct is loaded into Set 1 - Binding 0, populated at start of rendering a frame, must match with shader code
 	struct UBO {
@@ -161,6 +170,9 @@ private:
 
 		float ambient_light_color_energy[4];
 
+		float reflection_color[3];
+		uint32_t pad;
+
 		float ambient_color_sky_mix;
 		float fog_density;
 		float fog_height;
@@ -184,7 +196,8 @@ private:
 		float pass_alpha_multiplier;
 
 		float fog_sky_affect;
-		float _pad_std140[3];
+		uint32_t frame_number;
+		float _pad_std140[2];
 	};
 
 	struct UBODATA {

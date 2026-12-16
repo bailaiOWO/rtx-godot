@@ -1,0 +1,12 @@
+tinyNeDO
+Copyright 2026 wrong-nebula
+
+This project is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Based on Neural Deformable Optimizer (NeDO) by Jingyu Zhou et al.
+https://zhoujingyu.com/nedo/
+https://github.com/zhojyu/nedo (Apache License 2.0)
+
+Godot integration by rgoza1996, https://github.com/wrong-nebula/tinyNeDO/pull/16
+Revision 0117e0c6d8ec919308d13e2f381c4be8f0fa3c6b. Modified for RTX Godot
+with bundled model weights, export support and a Jolt / path tracing demo.
